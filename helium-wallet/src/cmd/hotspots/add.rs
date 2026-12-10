@@ -1,16 +1,16 @@
 use crate::{cmd::*, result::Context, txn_envelope::TxnEnvelope};
 use chrono::{DateTime, Utc};
-use helium_crypto::{KeyTag, Keypair, PublicKey, Sign};
+use helium_crypto::{KeyTag, Keypair, PublicKey};
 use helium_lib::{
     asset, b64,
     blockchain_api::types::{
         DataOnlyNetwork, IssueDataOnlyHotspotRequest, OnboardDataOnlyHotspotRequest,
     },
-    hotspot::{self, cert},
+    hotspot::{cert, dataonly},
     keypair::Signer,
     verify,
 };
-use helium_proto::{BlockchainTxn, BlockchainTxnAddGatewayV1, Message, Txn};
+use helium_proto::{BlockchainTxn, BlockchainTxnAddGatewayV1, Txn};
 use rand::rngs::OsRng;
 use serde::Serialize;
 use std::{io::Write, time::Duration};
@@ -242,57 +242,20 @@ impl MobileCommand {
     }
 }
 
-/// A newly generated data-only hotspot key with its animal name.
-#[derive(Debug, Serialize)]
-struct IssueHotspot {
-    key: PublicKey,
-    name: String,
-}
-
-/// A base64-encoded add-gateway token paired with the hotspot it was generated
-/// for.
-#[derive(Debug, Serialize)]
-struct IssueToken {
-    hotspot: IssueHotspot,
-    token: String,
-}
-
-/// Generate a fresh gateway keypair and a signed add-gateway token for it. This
-/// is offline: no chain interaction, just key generation and a helium-key
-/// signature over the add-gateway envelope.
-fn issue_token(gw_keypair: &Keypair) -> Result<IssueToken> {
-    let mut txn = BlockchainTxnAddGatewayV1 {
-        gateway: gw_keypair.public_key().to_vec(),
-        gateway_signature: vec![],
-        owner: vec![],
-        owner_signature: vec![],
-        payer: vec![],
-        payer_signature: vec![],
-        fee: 0,
-        staking_fee: 0,
-    };
-    txn.gateway_signature = gw_keypair.sign(&txn.encode_to_vec())?;
-
-    let envelope = BlockchainTxn {
-        txn: Some(Txn::AddGateway(txn)),
-    };
-    Ok(IssueToken {
-        hotspot: IssueHotspot {
-            key: gw_keypair.public_key().clone(),
-            name: hotspot::name(gw_keypair.public_key()),
-        },
-        token: b64::encode_message(&envelope)?,
-    })
-}
-
 /// Create an add-gateway token for a mobile data-only Hotspot
 #[derive(Debug, Clone, clap::Args)]
-struct MobileToken {}
+struct MobileToken {
+    /// Wallet the Hotspot will be issued to. Defaults to this wallet. Only this
+    /// wallet can onboard the token.
+    #[arg(long)]
+    owner: Option<Pubkey>,
+}
 
 impl MobileToken {
-    pub async fn run(&self, _opts: Opts) -> Result {
+    pub async fn run(&self, opts: Opts) -> Result {
+        let owner = opts.maybe_wallet_key(self.owner)?;
         let gw_keypair = Keypair::generate(KeyTag::default(), &mut OsRng);
-        print_json(&issue_token(&gw_keypair)?)
+        print_json(&dataonly::issue_token(&gw_keypair, &owner)?)
     }
 }
 

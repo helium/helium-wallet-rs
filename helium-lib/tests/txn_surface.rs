@@ -47,7 +47,8 @@ use helium_lib::{
 #[test]
 fn add_gateway_token_round_trips_through_its_serialized_shape() {
     let keypair = helium_crypto::Keypair::generate(Default::default(), &mut rand::rngs::OsRng);
-    let issued = issue_token(&keypair).expect("mint an add-gateway token");
+    let owner = helium_lib::keypair::Pubkey::new_unique();
+    let issued = issue_token(&keypair, &owner).expect("mint an add-gateway token");
 
     let json = serde_json::to_value(&issued).expect("serialize the issued token");
     let token = json["token"].as_str().expect("a `token` string field");

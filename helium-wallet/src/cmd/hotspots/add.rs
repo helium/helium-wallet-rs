@@ -194,14 +194,20 @@ impl MobileCommand {
     }
 }
 
-/// Create an onboarding transaction for a mobile data-only Hotspot
+/// Create an add-gateway token for a mobile data-only Hotspot
 #[derive(Debug, Clone, clap::Args)]
-struct MobileToken {}
+struct MobileToken {
+    /// Wallet the Hotspot will be issued to. Defaults to this wallet. Only this
+    /// wallet can onboard the token.
+    #[arg(long)]
+    owner: Option<Pubkey>,
+}
 
 impl MobileToken {
-    pub async fn run(&self, _opts: Opts) -> Result {
+    pub async fn run(&self, opts: Opts) -> Result {
+        let owner = opts.maybe_wallet_key(self.owner)?;
         let gw_keypair = helium_crypto::Keypair::generate(KeyTag::default(), &mut OsRng);
-        let issue_token = hotspot::dataonly::issue_token(&gw_keypair)?;
+        let issue_token = hotspot::dataonly::issue_token(&gw_keypair, &owner)?;
         print_json(&issue_token)
     }
 }

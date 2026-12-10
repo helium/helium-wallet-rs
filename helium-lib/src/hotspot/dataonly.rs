@@ -8,7 +8,7 @@ use crate::{
     error::{DecodeError, EncodeError, Error},
     helium_entity_manager, helium_sub_daos, hotspot,
     hotspot::{HotspotInfoUpdate, ECC_VERIFIER},
-    keypair::{Keypair, Pubkey},
+    keypair::{self, Keypair, Pubkey},
     kta, message, priority_fee,
     programs::{SPL_NOOP_PROGRAM_ID, TOKEN_METADATA_PROGRAM_ID},
     solana_sdk::{
@@ -355,11 +355,18 @@ pub struct IssueToken {
     token: String,
 }
 
-pub fn issue_token(gw_keypair: &helium_crypto::Keypair) -> Result<IssueToken, Error> {
+/// Creates a signed add-gateway token from a gateway keypair for data-only hotspot issuance.
+///
+/// The gateway signs over `owner`, and the ECC verifier only co-signs an issue
+/// whose recipient is that owner, so the token can only be issued to `owner`.
+pub fn issue_token(
+    gw_keypair: &helium_crypto::Keypair,
+    owner: &Pubkey,
+) -> Result<IssueToken, Error> {
     let mut txn = BlockchainTxnAddGatewayV1 {
         gateway: gw_keypair.public_key().to_vec(),
         gateway_signature: vec![],
-        owner: vec![],
+        owner: keypair::to_helium_pubkey(owner)?.to_vec(),
         owner_signature: vec![],
         payer: vec![],
         payer_signature: vec![],
@@ -447,12 +454,20 @@ mod tests {
     #[test]
     fn roundtrip_issue_token() {
         let gw_keypair = helium_crypto::Keypair::generate(Default::default(), &mut OsRng);
-        let issue_token = issue_token(&gw_keypair).expect("issue token");
+        let owner = Pubkey::new_unique();
+        let issue_token = issue_token(&gw_keypair, &owner).expect("issue token");
         let gw_pubkey =
             helium_crypto::PublicKey::try_from(issue_token.hotspot.key).expect("hotspot key");
         let decoded = issue_token_to_add_tx(&issue_token.token).expect("decoded issue token");
         let decoded_gw_pubkey =
             helium_crypto::PublicKey::try_from(decoded.gateway).expect("decoded hotspot key");
         assert_eq!(gw_pubkey, decoded_gw_pubkey);
+        // The ECC verifier refuses an add-gateway whose owner is not an
+        // ed25519 mainnet key for the issue recipient.
+        let decoded_owner =
+            helium_crypto::PublicKey::from_bytes(&decoded.owner).expect("decoded owner key");
+        assert_eq!(decoded_owner.key_type(), helium_crypto::KeyType::Ed25519);
+        assert_eq!(decoded_owner.network, helium_crypto::Network::MainNet);
+        assert_eq!(&decoded.owner[1..], owner.as_ref());
     }
 }

@@ -83,6 +83,8 @@ use crate::{
             RpcAccountInfoConfig, RpcSimulateTransactionAccountsConfig,
             RpcSimulateTransactionConfig,
         },
+        rpc_custom_error::JSON_RPC_SERVER_ERROR_MIN_CONTEXT_SLOT_NOT_REACHED,
+        rpc_request::RpcError,
     },
     solana_sdk::{
         account::Account,
@@ -109,7 +111,11 @@ use solana_address_lookup_table_interface::{
 use solana_transaction_status::{
     UiInnerInstructions, UiInstruction, UiParsedInstruction, UiTransactionEncoding,
 };
-use std::collections::{BTreeSet, HashMap};
+use std::{
+    collections::{BTreeSet, HashMap},
+    future::Future,
+    time::Duration,
+};
 
 /// The Token-2022 program, which the taker's token accounts may belong to.
 const TOKEN_2022: Pubkey = pubkey!("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
@@ -137,6 +143,15 @@ const SHARED_ACCOUNTS_ROUTE_V2: [u8; 8] = [0xd1, 0x98, 0x53, 0x93, 0x7c, 0xfe, 0
 const MAX_ACCOUNTS_PER_REQUEST: usize = 100;
 /// The most characters of quote text a refusal carries.
 const MAX_ERROR_BODY_LEN: usize = 200;
+/// How many more times a slot-pinned read is sent after the node answers
+/// that it has not reached the slot, and the pause before each: at most
+/// five requests and two seconds of pauses for one read.
+const NODE_BEHIND_RETRIES: usize = 4;
+const NODE_BEHIND_PAUSE: Duration = if cfg!(test) {
+    Duration::from_millis(1)
+} else {
+    Duration::from_millis(500)
+};
 
 /// Why a swap was not signed: the request cannot describe a swap, a request
 /// to the building service or a chain read failed, the transaction is
@@ -413,10 +428,9 @@ impl SwapChain for SolanaRpcClient {
                 commitment: Some(self.commitment()),
                 min_context_slot: Some(read.slot),
             };
-            let response = self
-                .get_multiple_accounts_with_config(chunk, config)
-                .await
-                .map_err(SwapRouteError::solana)?;
+            let response =
+                read_at_slot(|| self.get_multiple_accounts_with_config(chunk, config.clone()))
+                    .await?;
             read.slot = read.slot.max(response.context.slot);
             read.accounts.extend(response.value);
         }
@@ -444,10 +458,8 @@ impl SwapChain for SolanaRpcClient {
             min_context_slot: Some(min_context_slot),
             inner_instructions: true,
         };
-        let result = self
-            .simulate_transaction_with_config(txn, config)
-            .await
-            .map_err(SwapRouteError::solana)?
+        let result = read_at_slot(|| self.simulate_transaction_with_config(txn, config.clone()))
+            .await?
             .value;
         let accounts = result
             .accounts
@@ -469,6 +481,41 @@ impl SwapChain for SolanaRpcClient {
     }
 }
 
+/// Send one slot-pinned read, and send it again, unchanged, while the node
+/// answers `-32016` (minimum context slot not reached), up to
+/// [`NODE_BEHIND_RETRIES`] more times [`NODE_BEHIND_PAUSE`] apart. That
+/// answer says only that the node that answered is behind the slot asked
+/// for, not what the chain holds, and an endpoint that pools nodes
+/// may route the next request to one that has caught up. Any other error,
+/// and the last `-32016`, is returned.
+async fn read_at_slot<T, F, Fut>(read: F) -> Result<T, SwapRouteError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, ClientError>>,
+{
+    use backon::{ConstantBuilder, Retryable};
+    let backoff = ConstantBuilder::default()
+        .with_delay(NODE_BEHIND_PAUSE)
+        .with_max_times(NODE_BEHIND_RETRIES);
+    read.retry(backoff)
+        .sleep(futures_timer::Delay::new)
+        .when(is_node_behind)
+        .await
+        .map_err(SwapRouteError::solana)
+}
+
+/// Whether the node answered `-32016`: it has not reached the
+/// `minContextSlot` the request asked it to read at.
+fn is_node_behind(err: &ClientError) -> bool {
+    matches!(
+        err.kind(),
+        ClientErrorKind::RpcError(RpcError::RpcResponseError {
+            code: JSON_RPC_SERVER_ERROR_MIN_CONTEXT_SLOT_NOT_REACHED,
+            ..
+        })
+    )
+}
+
 /// Check `txn` against `request` and `min_out` (the quote's minimum output,
 /// from [`check_quote`]), set a fresh blockhash, and check a simulation of
 /// the unsigned transaction. Returns that unsigned transaction, the one the
@@ -477,9 +524,11 @@ impl SwapChain for SolanaRpcClient {
 /// Each chain read asks the node for the slot of the read before it or a
 /// later one (`minContextSlot`), so on a node that honours it the simulation
 /// runs against state no older than the before-state it is compared with.
-/// The answering slot is not checked. It may run against newer state: a
-/// change to a taker account that lands between the two reads is counted as
-/// the swap's.
+/// A node that has not reached that slot is asked again for a short while
+/// before the read fails (`read_at_slot`, on [`SolanaRpcClient`]). The
+/// answering slot is not checked. It may run against newer state: a change
+/// to a taker account that lands between the two reads is counted as the
+/// swap's.
 pub(crate) async fn verify_unsigned<S: SwapChain>(
     chain: &S,
     request: &SwapTerms,
@@ -1110,7 +1159,7 @@ pub(crate) mod tests {
     use crate::solana_client::{
         client_error,
         rpc_client::RpcClientConfig,
-        rpc_request::{RpcError, RpcRequest},
+        rpc_request::{RpcRequest, RpcResponseErrorData},
         rpc_sender::{RpcSender, RpcTransportStats},
     };
     use crate::solana_sdk::{
@@ -2781,6 +2830,151 @@ pub(crate) mod tests {
                 ("getMultipleAccounts", Some(12)),
                 ("simulateTransaction", Some(12)),
             ]
+        );
+    }
+
+    /// An RPC transport that records each request and answers its first
+    /// `errors` requests with the RPC error `code`, then answers account reads
+    /// from slot 12 and refuses anything else.
+    struct FailingSender {
+        code: i64,
+        errors: usize,
+        requests: Requests,
+    }
+
+    /// The requests a sender received: each one's method and parameters.
+    type Requests = Arc<Mutex<Vec<(String, Value)>>>;
+
+    #[async_trait::async_trait]
+    impl RpcSender for FailingSender {
+        async fn send(&self, request: RpcRequest, params: Value) -> client_error::Result<Value> {
+            let method = request.to_string();
+            let sent = {
+                let mut requests = self.requests.lock().expect("lock");
+                requests.push((method.clone(), params.clone()));
+                requests.len()
+            };
+            if sent <= self.errors {
+                return Err(RpcError::RpcResponseError {
+                    code: self.code,
+                    message: "node error".to_string(),
+                    data: RpcResponseErrorData::Empty,
+                }
+                .into());
+            }
+            match method.as_str() {
+                "getMultipleAccounts" => {
+                    let keys = params[0].as_array().map(Vec::len).unwrap_or_default();
+                    Ok(json!({ "context": { "slot": 12 }, "value": vec![Value::Null; keys] }))
+                }
+                _ => Err(RpcError::ForUser("not answered".to_string()).into()),
+            }
+        }
+
+        fn get_transport_stats(&self) -> RpcTransportStats {
+            Default::default()
+        }
+
+        fn url(&self) -> String {
+            "failing".to_string()
+        }
+    }
+
+    const MIN_CONTEXT_SLOT_NOT_REACHED: i64 = -32016;
+    const NODE_UNHEALTHY: i64 = -32005;
+
+    /// A client whose first `errors` requests are answered with `code`, and
+    /// the requests it records.
+    fn failing_rpc(code: i64, errors: usize) -> (SolanaRpcClient, Requests) {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let rpc = SolanaRpcClient::new_sender(
+            FailingSender {
+                code,
+                errors,
+                requests: requests.clone(),
+            },
+            RpcClientConfig::default(),
+        );
+        (rpc, requests)
+    }
+
+    fn min_context_slots(requests: &Mutex<Vec<(String, Value)>>) -> Vec<(String, Option<u64>)> {
+        requests
+            .lock()
+            .expect("lock")
+            .iter()
+            .map(|(method, params)| (method.clone(), params[1]["minContextSlot"].as_u64()))
+            .collect()
+    }
+
+    fn rpc_code(err: &SwapRouteError) -> Option<i64> {
+        match err {
+            SwapRouteError::Solana(err) => match err.kind() {
+                ClientErrorKind::RpcError(RpcError::RpcResponseError { code, .. }) => Some(*code),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_account_read_a_node_behind_answers_is_sent_again_at_the_same_slot() {
+        let (rpc, requests) = failing_rpc(MIN_CONTEXT_SLOT_NOT_REACHED, NODE_BEHIND_RETRIES);
+        let keys = [Pubkey::new_unique()];
+        let read = SwapChain::accounts(&rpc, &keys, 7).await.expect("read");
+        assert_eq!(read.slot, 12);
+        assert_eq!(
+            min_context_slots(&requests),
+            vec![("getMultipleAccounts".to_string(), Some(7)); 5]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_account_read_a_node_stays_behind_for_fails_with_its_answer() {
+        let (rpc, requests) = failing_rpc(MIN_CONTEXT_SLOT_NOT_REACHED, NODE_BEHIND_RETRIES + 1);
+        let keys = [Pubkey::new_unique()];
+        let err = SwapChain::accounts(&rpc, &keys, 7)
+            .await
+            .err()
+            .expect("the node stays behind");
+        assert_eq!(
+            rpc_code(&err),
+            Some(MIN_CONTEXT_SLOT_NOT_REACHED),
+            "{err:?}"
+        );
+        assert_eq!(
+            min_context_slots(&requests),
+            vec![("getMultipleAccounts".to_string(), Some(7)); 5]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_account_read_another_rpc_error_answers_is_not_sent_again() {
+        let (rpc, requests) = failing_rpc(NODE_UNHEALTHY, 1);
+        let keys = [Pubkey::new_unique()];
+        let err = SwapChain::accounts(&rpc, &keys, 7)
+            .await
+            .err()
+            .expect("the node is unhealthy");
+        assert_eq!(rpc_code(&err), Some(NODE_UNHEALTHY), "{err:?}");
+        assert_eq!(min_context_slots(&requests).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_simulation_a_node_behind_answers_is_sent_again_at_the_same_slot() {
+        let (rpc, requests) = failing_rpc(MIN_CONTEXT_SLOT_NOT_REACHED, 2);
+        let case = case(HNT_USDC);
+        let keys = [Pubkey::new_unique()];
+        // After the node catches up the sender refuses the simulation; only
+        // the requests before it are of interest.
+        let err = SwapChain::simulate(&rpc, &case.transaction, &keys, 12)
+            .await
+            .err()
+            .expect("the simulation is refused");
+        assert_eq!(rpc_code(&err), None, "{err:?}");
+        assert_eq!(
+            min_context_slots(&requests),
+            vec![("simulateTransaction".to_string(), Some(12)); 3]
         );
     }
 

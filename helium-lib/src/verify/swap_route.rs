@@ -143,10 +143,11 @@ const SHARED_ACCOUNTS_ROUTE_V2: [u8; 8] = [0xd1, 0x98, 0x53, 0x93, 0x7c, 0xfe, 0
 const MAX_ACCOUNTS_PER_REQUEST: usize = 100;
 /// The most characters of quote text a refusal carries.
 const MAX_ERROR_BODY_LEN: usize = 200;
-/// How many more times a slot-pinned read is sent after the node answers
-/// that it has not reached the slot, and the pause before each: at most
-/// five requests and two seconds of pauses for one read.
+/// How many more times a slot-pinned request (one accounts chunk, or the
+/// simulation) is sent after the node answers that it has not reached the
+/// slot: at most five sends and two seconds of pauses for one request.
 const NODE_BEHIND_RETRIES: usize = 4;
+/// The pause before each of those sends.
 const NODE_BEHIND_PAUSE: Duration = if cfg!(test) {
     Duration::from_millis(1)
 } else {
@@ -1179,7 +1180,7 @@ pub(crate) mod tests {
         atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     };
-    use std::{borrow::Cow, collections::BTreeMap, str::FromStr};
+    use std::{borrow::Cow, collections::BTreeMap, ops::RangeInclusive, str::FromStr};
 
     const HNT: Pubkey = pubkey!("hntyVP6YFm1Hg25TN9WGLqM12b8TQmcknKrdu1oxWux");
     const USDC: Pubkey = pubkey!("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
@@ -2833,12 +2834,13 @@ pub(crate) mod tests {
         );
     }
 
-    /// An RPC transport that records each request and answers its first
-    /// `errors` requests with the RPC error `code`, then answers account reads
-    /// from slot 12 and refuses anything else.
+    /// An RPC transport that records each request and answers the requests
+    /// numbered in `errors` (counting from 1) with the RPC error `code`; it
+    /// answers every other account read from slot 12 and refuses anything
+    /// else.
     struct FailingSender {
         code: i64,
-        errors: usize,
+        errors: RangeInclusive<usize>,
         requests: Requests,
     }
 
@@ -2854,7 +2856,7 @@ pub(crate) mod tests {
                 requests.push((method.clone(), params.clone()));
                 requests.len()
             };
-            if sent <= self.errors {
+            if self.errors.contains(&sent) {
                 return Err(RpcError::RpcResponseError {
                     code: self.code,
                     message: "node error".to_string(),
@@ -2886,6 +2888,12 @@ pub(crate) mod tests {
     /// A client whose first `errors` requests are answered with `code`, and
     /// the requests it records.
     fn failing_rpc(code: i64, errors: usize) -> (SolanaRpcClient, Requests) {
+        failing_rpc_at(code, 1..=errors)
+    }
+
+    /// A client whose requests numbered in `errors` (counting from 1) are
+    /// answered with `code`, and the requests it records.
+    fn failing_rpc_at(code: i64, errors: RangeInclusive<usize>) -> (SolanaRpcClient, Requests) {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let rpc = SolanaRpcClient::new_sender(
             FailingSender {
@@ -2946,6 +2954,56 @@ pub(crate) mod tests {
             min_context_slots(&requests),
             vec![("getMultipleAccounts".to_string(), Some(7)); 5]
         );
+    }
+
+    #[tokio::test]
+    async fn a_later_chunk_a_node_behind_answers_is_sent_again_at_the_first_chunk_s_slot() {
+        let (rpc, requests) = failing_rpc_at(MIN_CONTEXT_SLOT_NOT_REACHED, 2..=3);
+        let keys: Vec<Pubkey> = (0..MAX_ACCOUNTS_PER_REQUEST + 50)
+            .map(|_| Pubkey::new_unique())
+            .collect();
+        let read = SwapChain::accounts(&rpc, &keys, 7).await.expect("read");
+        assert_eq!(read.accounts.len(), keys.len());
+        let requests = requests.lock().expect("lock");
+        let sent: Vec<_> = requests
+            .iter()
+            .map(|(_, params)| {
+                (
+                    params[0].as_array().map(Vec::len),
+                    params[1]["minContextSlot"].as_u64(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            vec![
+                (Some(100), Some(7)),
+                (Some(50), Some(12)),
+                (Some(50), Some(12)),
+                (Some(50), Some(12)),
+            ]
+        );
+        assert_eq!(requests[2], requests[1]);
+        assert_eq!(requests[3], requests[1]);
+    }
+
+    #[tokio::test]
+    async fn a_simulation_a_node_stays_behind_for_fails_with_its_answer() {
+        let (rpc, requests) = failing_rpc(MIN_CONTEXT_SLOT_NOT_REACHED, NODE_BEHIND_RETRIES + 1);
+        let case = case(HNT_USDC);
+        let keys = [Pubkey::new_unique()];
+        let err = SwapChain::simulate(&rpc, &case.transaction, &keys, 12)
+            .await
+            .err()
+            .expect("the node stays behind");
+        assert_eq!(
+            rpc_code(&err),
+            Some(MIN_CONTEXT_SLOT_NOT_REACHED),
+            "{err:?}"
+        );
+        let requests = requests.lock().expect("lock");
+        assert_eq!(requests.len(), 5);
+        assert!(requests.iter().all(|request| *request == requests[0]));
     }
 
     #[tokio::test]

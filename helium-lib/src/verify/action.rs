@@ -1513,6 +1513,23 @@ mod tests {
     }
 
     #[test]
+    fn a_rewards_destination_updating_another_tokens_recipient_is_refused() {
+        let (w, d, a) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+        let built = destination_tx(&a, w, d);
+        assert_refused!(
+            assert_rewards_destination(&[built], ClaimableToken::Mobile, &a, &w, &d),
+            VerifyError::ActionAccount {
+                role: "recipient",
+                ..
+            }
+        );
+    }
+
+    #[test]
     fn a_rewards_destination_for_several_lazy_distributors_is_refused() {
         let (w, d, a) = (
             Pubkey::new_unique(),

@@ -1,5 +1,7 @@
 use crate::cmd::{squads::SquadsOpts, *};
-use helium_lib::{blockchain_api::types::HotspotBurnRequest, entity_key, keypair::Signer, verify};
+use helium_lib::{
+    asset, blockchain_api::types::HotspotBurnRequest, entity_key, keypair::Signer, verify,
+};
 
 #[derive(Clone, Debug, clap::Args)]
 /// Burn a given asset (NFT)
@@ -40,7 +42,10 @@ impl Cmd {
         if is_proposal {
             verify::wrapped::asset_burn(&unsigned)?;
         } else {
-            verify::assert_asset_burn(&unsigned, &signer.pubkey())?;
+            // The asset is resolved here rather than read from the response, so
+            // the burn is held to the asset this entity key names.
+            let asset = asset::for_entity_key(&client, &self.entity_key.as_entity_key()?).await?;
+            verify::assert_asset_burn(&unsigned, &asset.id, &signer.pubkey())?;
         }
         print_json(
             &self

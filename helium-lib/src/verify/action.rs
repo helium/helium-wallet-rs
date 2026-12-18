@@ -21,13 +21,14 @@ use crate::{
 };
 
 /// Bubblegum's `transfer` and `burn` name the asset's current owner at account
-/// index 1; `transfer` names the wallet it is handed to at index 3 and the
-/// asset's merkle tree at index 4.
+/// index 1. `transfer` names the wallet it is handed to at index 3 and the
+/// asset's merkle tree at index 4; `burn` names the tree at index 3.
 const ASSET_TRANSFER: &[&str] = &["transfer"];
 const ASSET_BURN: &[&str] = &["burn"];
 const LEAF_OWNER_INDEX: usize = 1;
 const NEW_LEAF_OWNER_INDEX: usize = 3;
-const MERKLE_TREE_INDEX: usize = 4;
+const TRANSFER_TREE_INDEX: usize = 4;
+const BURN_TREE_INDEX: usize = 3;
 
 /// `mint_data_credits_v0` names the wallet credited at index 4 and the wallet
 /// whose HNT pays for it at index 5.
@@ -214,15 +215,39 @@ fn bubblegum_asset_id(tree: &Pubkey, nonce: u64) -> Pubkey {
     id
 }
 
+/// Refuse unless the Bubblegum instruction `ix` acts on `asset`.
+///
+/// A Bubblegum instruction names its asset by a leaf: Bubblegum derives the
+/// asset's id from the merkle tree and the leaf nonce the instruction carries,
+/// and verifies the proof against a leaf hashed with that id. An instruction
+/// whose tree and nonce do not derive to `asset` therefore cannot act on it,
+/// and one that does cannot act on anything else. A tree loaded from a lookup
+/// table cannot be read, and is refused.
+fn assert_leaf_asset(
+    ix: &NamedInstruction<'_>,
+    tree_index: usize,
+    asset: &Pubkey,
+    action: &'static str,
+) -> Result<(), VerifyError> {
+    let tree = ix.account(tree_index)?;
+    let nonce = ix
+        .args()
+        .and_then(|args| args["nonce"].as_u64())
+        .ok_or(VerifyError::ActionUnreadable { action })?;
+    let actual = bubblegum_asset_id(&tree, nonce);
+    if actual != *asset {
+        return Err(VerifyError::ActionAccount {
+            action,
+            role: "asset",
+            expected: *asset,
+            actual,
+        });
+    }
+    Ok(())
+}
+
 /// Refuse unless the transaction hands `asset` to `recipient`, on `owner`'s
 /// authority, and does nothing else.
-///
-/// The transfer names its asset by a leaf: Bubblegum derives the asset's id from
-/// the merkle tree and the leaf nonce the transfer carries, and verifies the
-/// proof against a leaf hashed with that id. A transfer whose tree and nonce do
-/// not derive to `asset` therefore cannot move it, and one that does cannot move
-/// anything else. A tree loaded from a lookup table cannot be read, and is
-/// refused.
 pub fn assert_asset_transfer(
     txs: &[VersionedTransaction],
     asset: &Pubkey,
@@ -239,32 +264,16 @@ pub fn assert_asset_transfer(
     .sole(txs)?;
     account_is(&ix, NEW_LEAF_OWNER_INDEX, recipient, ACTION, "recipient")?;
     account_is(&ix, LEAF_OWNER_INDEX, owner, ACTION, "current owner")?;
-    let tree = ix.account(MERKLE_TREE_INDEX)?;
-    let nonce = ix
-        .args()
-        .and_then(|args| args["nonce"].as_u64())
-        .ok_or(VerifyError::ActionUnreadable { action: ACTION })?;
-    let actual = bubblegum_asset_id(&tree, nonce);
-    if actual != *asset {
-        return Err(VerifyError::ActionAccount {
-            action: ACTION,
-            role: "asset",
-            expected: *asset,
-            actual,
-        });
-    }
-    Ok(())
+    assert_leaf_asset(&ix, TRANSFER_TREE_INDEX, asset, ACTION)
 }
 
-/// Refuse unless the transaction burns one asset held by `owner`, and does
+/// Refuse unless the transaction burns `asset`, held by `owner`, and does
 /// nothing else.
-///
-/// Which asset is not checked: the burn names its leaf by a merkle proof over
-/// the tree, and resolving an entity key to that leaf is the lookup the request
-/// already delegated. So this refuses a batch burning more than the one asset
-/// asked for, and a burn of an asset held by someone else, and does not refuse a
-/// different asset of `owner`'s.
-pub fn assert_asset_burn(txs: &[VersionedTransaction], owner: &Pubkey) -> Result<(), VerifyError> {
+pub fn assert_asset_burn(
+    txs: &[VersionedTransaction],
+    asset: &Pubkey,
+    owner: &Pubkey,
+) -> Result<(), VerifyError> {
     const ACTION: &str = "asset burn";
     let ix = Action {
         name: ACTION,
@@ -273,7 +282,8 @@ pub fn assert_asset_burn(txs: &[VersionedTransaction], owner: &Pubkey) -> Result
         setup: &[],
     }
     .sole(txs)?;
-    account_is(&ix, LEAF_OWNER_INDEX, owner, ACTION, "owner")
+    account_is(&ix, LEAF_OWNER_INDEX, owner, ACTION, "owner")?;
+    assert_leaf_asset(&ix, BURN_TREE_INDEX, asset, ACTION)
 }
 
 /// Refuse unless the transaction credits DC to `recipient`, paid for by
@@ -751,6 +761,7 @@ mod tests {
         // drains the signer.
         let w = Pubkey::new_unique();
         let t = Transfer::new(w, Pubkey::new_unique());
+        let b = Burn::new(w);
         let onboard = onboard_request(w, HOTSPOT, Some(LAT), Some(LON));
         let update = update_request(w, HOTSPOT, Some((LAT, LON)), None, None);
         let info = SubDao::Iot.info_key(&hotspot(HOTSPOT));
@@ -763,8 +774,8 @@ mod tests {
             ),
             (
                 "asset burn",
-                asset_burn_tx(w),
-                Box::new(|txs| assert_asset_burn(txs, &w)),
+                b.tx(),
+                Box::new(|txs| assert_asset_burn(txs, &b.asset(), &w)),
             ),
             (
                 "dc delegate",
@@ -883,10 +894,6 @@ mod tests {
         }
 
         fn tx(&self) -> VersionedTransaction {
-            // root, data_hash, creator_hash, nonce, index
-            let mut body = vec![0u8; 32 * 3];
-            body.extend_from_slice(&self.nonce.to_le_bytes());
-            body.extend_from_slice(&0u32.to_le_bytes());
             let mut a = vec![
                 Pubkey::new_unique(),
                 self.owner,
@@ -895,8 +902,22 @@ mod tests {
                 self.tree,
             ];
             a.extend(filler(3));
-            tx(KnownProgram::Bubblegum, D_ASSET_TRANSFER, &body, &a)
+            tx(
+                KnownProgram::Bubblegum,
+                D_ASSET_TRANSFER,
+                &leaf_args(self.nonce),
+                &a,
+            )
         }
+    }
+
+    /// The arguments of a Bubblegum leaf instruction at `nonce`: root,
+    /// data_hash, creator_hash, nonce, index.
+    fn leaf_args(nonce: u64) -> Vec<u8> {
+        let mut body = vec![0u8; 32 * 3];
+        body.extend_from_slice(&nonce.to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body
     }
 
     #[test]
@@ -987,7 +1008,7 @@ mod tests {
         let t = Transfer::new(Pubkey::new_unique(), Pubkey::new_unique());
         let mut built = t.tx();
         if let VersionedMessage::Legacy(msg) = &mut built.message {
-            msg.instructions[0].accounts[MERKLE_TREE_INDEX] = 99;
+            msg.instructions[0].accounts[TRANSFER_TREE_INDEX] = 99;
         }
         let err = assert_asset_transfer(&[built], &t.asset(), &t.owner, &t.recipient)
             .expect_err("an unreadable tree must be refused");
@@ -1048,30 +1069,71 @@ mod tests {
 
     // --- asset burn -----------------------------------------------------
 
-    fn asset_burn_tx(owner: Pubkey) -> VersionedTransaction {
-        let mut a = vec![Pubkey::new_unique(), owner, owner];
-        a.extend(filler(4));
-        tx(KnownProgram::Bubblegum, D_ASSET_BURN, &[], &a)
+    struct Burn {
+        owner: Pubkey,
+        tree: Pubkey,
+        nonce: u64,
+    }
+
+    impl Burn {
+        fn new(owner: Pubkey) -> Self {
+            Self {
+                owner,
+                tree: Pubkey::new_unique(),
+                nonce: 7,
+            }
+        }
+
+        fn asset(&self) -> Pubkey {
+            bubblegum_asset_id(&self.tree, self.nonce)
+        }
+
+        fn tx(&self) -> VersionedTransaction {
+            let mut a = vec![Pubkey::new_unique(), self.owner, self.owner, self.tree];
+            a.extend(filler(3));
+            tx(
+                KnownProgram::Bubblegum,
+                D_ASSET_BURN,
+                &leaf_args(self.nonce),
+                &a,
+            )
+        }
     }
 
     #[test]
     fn an_asset_burn_of_an_owned_asset_is_accepted() {
-        let w = Pubkey::new_unique();
-        assert_asset_burn(&[asset_burn_tx(w)], &w).expect("an owned asset");
+        let b = Burn::new(Pubkey::new_unique());
+        assert_asset_burn(&[b.tx()], &b.asset(), &b.owner).expect("an owned asset");
     }
 
     #[test]
     fn an_asset_burn_of_someone_elses_asset_is_refused() {
-        let w = Pubkey::new_unique();
-        let err = assert_asset_burn(&[asset_burn_tx(Pubkey::new_unique())], &w)
+        let b = Burn::new(Pubkey::new_unique());
+        let err = assert_asset_burn(&[b.tx()], &b.asset(), &Pubkey::new_unique())
             .expect_err("another owner's asset must be refused");
-        assert!(matches!(err, VerifyError::ActionAccount { .. }), "{err}");
+        assert!(
+            matches!(err, VerifyError::ActionAccount { role: "owner", .. }),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn an_asset_burn_of_another_asset_of_the_owner_is_refused() {
+        let b = Burn::new(Pubkey::new_unique());
+        let requested = b.asset();
+        let other = Burn { nonce: 8, ..b };
+        let err = assert_asset_burn(&[other.tx()], &requested, &other.owner)
+            .expect_err("another leaf must be refused");
+        assert!(
+            matches!(err, VerifyError::ActionAccount { role: "asset", .. }),
+            "{err}"
+        );
     }
 
     #[test]
     fn a_batch_burning_two_assets_is_refused() {
-        let w = Pubkey::new_unique();
-        let err = assert_asset_burn(&[asset_burn_tx(w), asset_burn_tx(w)], &w)
+        let b = Burn::new(Pubkey::new_unique());
+        let err = assert_asset_burn(&[b.tx(), b.tx()], &b.asset(), &b.owner)
             .expect_err("a batch must be refused");
         assert!(
             matches!(err, VerifyError::ActionCount { found: 2, .. }),
@@ -1081,7 +1143,7 @@ mod tests {
 
     #[test]
     fn a_proposal_carrying_an_asset_burn_is_refused() {
-        let err = wrapped::asset_burn(&[asset_burn_tx(Pubkey::new_unique())])
+        let err = wrapped::asset_burn(&[Burn::new(Pubkey::new_unique()).tx()])
             .expect_err("a proposal must wrap it");
         assert!(matches!(err, VerifyError::ActionNotWrapped { .. }), "{err}");
     }

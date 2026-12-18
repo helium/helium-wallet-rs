@@ -4,30 +4,8 @@ use helium_lib::{
         DeploymentInfo, DeviceType, LatLng, UpdateInfoFeePayer, UpdateInfoRequest,
     },
     keypair::Signer,
-    transaction::VersionedTransaction,
     verify,
 };
-
-/// Hold the built update to the request it was built from.
-fn assert_updates_hotspot(
-    unsigned: &[VersionedTransaction],
-    wallet: &Pubkey,
-    request: &UpdateInfoRequest,
-) -> Result<()> {
-    let (lat, lon) = match request.location {
-        Some(LatLng { lat, lng }) => (Some(lat), Some(lng)),
-        None => (None, None),
-    };
-    verify::assert_hotspot_update(
-        unsigned,
-        wallet,
-        lat,
-        lon,
-        request.gain.is_some(),
-        request.elevation.is_some(),
-    )?;
-    Ok(())
-}
 
 #[derive(Debug, Clone, clap::Args)]
 /// Assert a Hotspot's on-chain info (location and device details).
@@ -102,7 +80,11 @@ impl IotCmd {
             deployment_info: None,
         };
         let response = api.update_info(&request).await?;
-        assert_updates_hotspot(&response.decode_transactions()?, &signer.pubkey(), &request)?;
+        verify::assert_hotspot_update(
+            &response.decode_transactions()?,
+            &signer.pubkey(),
+            &request,
+        )?;
         print_json(
             &self
                 .commit
@@ -170,7 +152,11 @@ impl MobileCmd {
             deployment_info: self.deployment_info(),
         };
         let response = api.update_info(&request).await?;
-        assert_updates_hotspot(&response.decode_transactions()?, &signer.pubkey(), &request)?;
+        verify::assert_hotspot_update(
+            &response.decode_transactions()?,
+            &signer.pubkey(),
+            &request,
+        )?;
         print_json(
             &self
                 .commit

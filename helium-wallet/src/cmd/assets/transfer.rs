@@ -1,5 +1,6 @@
 use crate::cmd::{squads::SquadsOpts, *};
 use helium_lib::{
+    asset,
     blockchain_api::types::TransferHotspotRequest,
     entity_key,
     keypair::{Pubkey, Signer},
@@ -48,7 +49,10 @@ impl Cmd {
         if is_proposal {
             verify::wrapped::asset_transfer(&unsigned)?;
         } else {
-            verify::assert_asset_transfer(&unsigned, &signer.pubkey(), &self.recipient)?;
+            // The asset is resolved here rather than read from the response, so
+            // the transfer is held to the asset this entity key names.
+            let asset = asset::for_entity_key(&client, &self.entity_key.as_entity_key()?).await?;
+            verify::assert_asset_transfer(&unsigned, &asset.id, &signer.pubkey(), &self.recipient)?;
         }
         print_json(
             &self

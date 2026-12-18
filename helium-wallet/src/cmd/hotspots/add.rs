@@ -123,7 +123,7 @@ async fn perform_add(
                 add_gateway_txn,
             })
             .await?;
-        verify::assert_hotspot_issue(&response.decode_transactions()?, &signer.pubkey())?;
+        verify::assert_hotspot_issue(&response.decode_transactions()?, &gateway, &signer.pubkey())?;
         // The onboarding server co-signs issue with the ECC verifier; preserve
         // that signature and the server's blockhash when adding the owner's.
         commit
@@ -156,22 +156,20 @@ async fn perform_add(
     // issued, or `--commit` submitted the issue above. Without this, a dry run
     // of a brand-new hotspot has nothing to onboard.
     let onboard_response = if hotspot_issued || commit.commit {
-        let response = api
-            .onboard_data_only_hotspot(&OnboardDataOnlyHotspotRequest {
-                wallet_address: wallet,
-                network,
-                hotspot_address: gateway.to_string(),
-                lat: assertion.lat,
-                lng: assertion.lon,
-                elevation: assertion.elevation,
-                gain: assertion.gain,
-            })
-            .await?;
+        let request = OnboardDataOnlyHotspotRequest {
+            wallet_address: wallet,
+            network,
+            hotspot_address: gateway.to_string(),
+            lat: assertion.lat,
+            lng: assertion.lon,
+            elevation: assertion.elevation,
+            gain: assertion.gain,
+        };
+        let response = api.onboard_data_only_hotspot(&request).await?;
         verify::assert_hotspot_onboard(
             &response.decode_transactions()?,
             &signer.pubkey(),
-            assertion.lat,
-            assertion.lon,
+            &request,
         )?;
         commit
             .commit_via_api(

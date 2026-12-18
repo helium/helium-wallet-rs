@@ -11,6 +11,7 @@
 //! request constructors accept `u64` and stringify.
 
 use crate::{
+    dao::SubDao,
     error::{DecodeError, EncodeError},
     keypair::Pubkey,
     transaction::VersionedTransaction,
@@ -297,6 +298,15 @@ pub enum RewardNetwork {
 pub enum DeviceType {
     Iot,
     Mobile,
+}
+
+impl From<DeviceType> for SubDao {
+    fn from(device: DeviceType) -> Self {
+        match device {
+            DeviceType::Iot => Self::Iot,
+            DeviceType::Mobile => Self::Mobile,
+        }
+    }
 }
 
 /// A latitude/longitude pair.
@@ -606,6 +616,15 @@ pub struct ClaimHotspotRewardsRequest {
 pub enum DataOnlyNetwork {
     Iot,
     Mobile,
+}
+
+impl From<DataOnlyNetwork> for SubDao {
+    fn from(network: DataOnlyNetwork) -> Self {
+        match network {
+            DataOnlyNetwork::Iot => Self::Iot,
+            DataOnlyNetwork::Mobile => Self::Mobile,
+        }
+    }
 }
 
 /// Body for `POST /hotspots/data-only/issue`.

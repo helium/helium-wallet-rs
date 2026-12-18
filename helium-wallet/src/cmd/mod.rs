@@ -1440,7 +1440,10 @@ mod guard_call_sites {
 
     #[test]
     fn a_hotspot_update_checks_its_owner_and_location() {
-        assert_guarded(include_str!("hotspots/update.rs"), "assert_updates_hotspot");
+        assert_guarded(
+            include_str!("hotspots/update.rs"),
+            "verify::assert_hotspot_update",
+        );
     }
 
     #[test]

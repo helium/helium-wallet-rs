@@ -52,9 +52,10 @@ pub enum VerifyError {
     #[error("transaction is anchored to a durable nonce and would never expire")]
     NonceAnchored,
     /// An allowed program is invoked with an instruction that is not. `tag` is
-    /// the instruction's leading discriminator byte, absent when it carries no
-    /// data, and is what names the offending call in a refusal an operator
-    /// reads without the transaction in front of them.
+    /// the instruction's leading byte (an Anchor program's first discriminator
+    /// byte), absent when it carries no data, and is what names the offending
+    /// call in a refusal an operator reads without the transaction in front of
+    /// them.
     #[error("{program} is invoked with instruction {tag:?}, which is not expected here")]
     UnexpectedInstruction { program: Pubkey, tag: Option<u8> },
     /// The transaction carries a different number of the requested action than
@@ -88,6 +89,10 @@ pub enum VerifyError {
     /// check against them cannot be made. Unreadable is not absent.
     #[error("{action} arguments could not be read")]
     ActionUnreadable { action: &'static str },
+    /// A field of the request the transaction is held to does not parse, so
+    /// the action cannot be compared with it.
+    #[error("the request's {field} could not be read")]
+    RequestUnreadable { field: &'static str },
     /// A proposal carries an action at the top level that it should only wrap.
     #[error("a proposal carries a top-level {action} instead of wrapping it")]
     ActionNotWrapped { action: &'static str },

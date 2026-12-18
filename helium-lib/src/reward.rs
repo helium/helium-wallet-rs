@@ -91,19 +91,23 @@ impl ClaimableToken {
         );
         key
     }
-    pub fn recipient_key_from_kta(
-        &self,
-        kta: &helium_entity_manager::accounts::KeyToAssetV0,
-    ) -> Pubkey {
+    /// The recipient account that keeps where `asset`'s rewards for this token go.
+    pub fn recipient_key(&self, asset: &Pubkey) -> Pubkey {
         let (key, _) = Pubkey::find_program_address(
             &[
                 b"recipient",
                 self.lazy_distributor_key().as_ref(),
-                kta.asset.as_ref(),
+                asset.as_ref(),
             ],
             &lazy_distributor::ID,
         );
         key
+    }
+    pub fn recipient_key_from_kta(
+        &self,
+        kta: &helium_entity_manager::accounts::KeyToAssetV0,
+    ) -> Pubkey {
+        self.recipient_key(&kta.asset)
     }
 }
 

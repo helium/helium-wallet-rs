@@ -12,11 +12,14 @@
 
 use super::{find_methods, instruction_program, NamedInstruction, VerifyError};
 use crate::{
+    asset,
     blockchain_api::types::{LatLng, OnboardDataOnlyHotspotRequest, UpdateInfoRequest},
     dao::{Dao, SubDao},
     hotspot,
     keypair::Pubkey,
     programs::KnownProgram,
+    reward::ClaimableToken,
+    token::{Token, TokenAmount},
     transaction::VersionedTransaction,
 };
 
@@ -31,7 +34,8 @@ const TRANSFER_TREE_INDEX: usize = 4;
 const BURN_TREE_INDEX: usize = 3;
 
 /// `mint_data_credits_v0` names the wallet credited at index 4 and the wallet
-/// whose HNT pays for it at index 5.
+/// whose HNT pays for it at index 5, and carries the HNT or DC amount in its
+/// arguments.
 const DC_MINT: &[&str] = &["mint_data_credits_v0"];
 const DC_RECIPIENT_INDEX: usize = 4;
 const DC_MINT_OWNER_INDEX: usize = 5;
@@ -106,7 +110,17 @@ struct Action<'a> {
     setup: &'a [&'a str],
 }
 
-impl Action<'_> {
+impl<'a> Action<'a> {
+    /// An action with no setup instructions.
+    fn new(name: &'static str, program: KnownProgram, methods: &'a [&'a str]) -> Self {
+        Self {
+            name,
+            program,
+            methods,
+            setup: &[],
+        }
+    }
+
     /// Refuse any top-level instruction across `txs` that is not this action's.
     fn holds_only(&self, txs: &[VersionedTransaction]) -> Result<(), VerifyError> {
         let compute_budget = KnownProgram::ComputeBudget.id();
@@ -139,12 +153,18 @@ impl Action<'_> {
             })
     }
 
-    /// The one instruction across `txs` that is this action, in transactions
-    /// that hold nothing else.
+    /// The one instruction that is this action, in the one transaction a builder
+    /// returns for it, which holds nothing else.
+    ///
+    /// A second transaction is refused even when it holds only Compute Budget
+    /// instructions, which `holds_only` lets through.
     fn sole<'t>(
         &self,
         txs: &'t [VersionedTransaction],
     ) -> Result<NamedInstruction<'t>, VerifyError> {
+        if txs.len() != 1 {
+            return Err(VerifyError::TransactionCount { found: txs.len() });
+        }
         self.holds_only(txs)?;
         one(txs, self.program, self.methods, self.name)
     }
@@ -206,15 +226,6 @@ fn requested_hotspot(key: &str) -> Result<helium_crypto::PublicKey, VerifyError>
     })
 }
 
-/// The id Bubblegum gives the asset at leaf `nonce` of `tree`.
-fn bubblegum_asset_id(tree: &Pubkey, nonce: u64) -> Pubkey {
-    let (id, _) = Pubkey::find_program_address(
-        &[b"asset", tree.as_ref(), &nonce.to_le_bytes()],
-        &KnownProgram::Bubblegum.id(),
-    );
-    id
-}
-
 /// Refuse unless the Bubblegum instruction `ix` acts on `asset`.
 ///
 /// A Bubblegum instruction names its asset by a leaf: Bubblegum derives the
@@ -234,7 +245,7 @@ fn assert_leaf_asset(
         .args()
         .and_then(|args| args["nonce"].as_u64())
         .ok_or(VerifyError::ActionUnreadable { action })?;
-    let actual = bubblegum_asset_id(&tree, nonce);
+    let actual = asset::id_for_leaf(&tree, nonce);
     if actual != *asset {
         return Err(VerifyError::ActionAccount {
             action,
@@ -255,13 +266,7 @@ pub fn assert_asset_transfer(
     recipient: &Pubkey,
 ) -> Result<(), VerifyError> {
     const ACTION: &str = "asset transfer";
-    let ix = Action {
-        name: ACTION,
-        program: KnownProgram::Bubblegum,
-        methods: ASSET_TRANSFER,
-        setup: &[],
-    }
-    .sole(txs)?;
+    let ix = Action::new(ACTION, KnownProgram::Bubblegum, ASSET_TRANSFER).sole(txs)?;
     account_is(&ix, NEW_LEAF_OWNER_INDEX, recipient, ACTION, "recipient")?;
     account_is(&ix, LEAF_OWNER_INDEX, owner, ACTION, "current owner")?;
     assert_leaf_asset(&ix, TRANSFER_TREE_INDEX, asset, ACTION)
@@ -275,36 +280,43 @@ pub fn assert_asset_burn(
     owner: &Pubkey,
 ) -> Result<(), VerifyError> {
     const ACTION: &str = "asset burn";
-    let ix = Action {
-        name: ACTION,
-        program: KnownProgram::Bubblegum,
-        methods: ASSET_BURN,
-        setup: &[],
-    }
-    .sole(txs)?;
+    let ix = Action::new(ACTION, KnownProgram::Bubblegum, ASSET_BURN).sole(txs)?;
     account_is(&ix, LEAF_OWNER_INDEX, owner, ACTION, "owner")?;
     assert_leaf_asset(&ix, BURN_TREE_INDEX, asset, ACTION)
 }
 
-/// Refuse unless the transaction credits DC to `recipient`, paid for by
-/// `owner`'s HNT.
+/// Refuse unless the transaction mints `amount` to `recipient`, paid for by
+/// `owner`'s HNT, and does nothing else.
+///
+/// `amount` is either the HNT to burn or the DC to receive, whichever the
+/// request named, and the other amount must be unset. Any other token is
+/// refused as an unreadable request.
 ///
 /// DC is non-transferable once minted, so a substituted recipient is not
 /// recoverable: the HNT burns either way and the credits land elsewhere for
 /// good.
-///
-/// This holds the mint instruction only, not what the transactions carry beside
-/// it: the mint can arrive with a separate validator-tip transaction, which
-/// moves SOL to the tip account.
 pub fn assert_dc_mint(
     txs: &[VersionedTransaction],
     owner: &Pubkey,
     recipient: &Pubkey,
+    amount: &TokenAmount,
 ) -> Result<(), VerifyError> {
     const ACTION: &str = "data-credits mint";
-    let ix = one(txs, KnownProgram::DataCredits, DC_MINT, ACTION)?;
+    let (set, unset) = match amount.token {
+        Token::Hnt => ("hnt_amount", "dc_amount"),
+        Token::Dc => ("dc_amount", "hnt_amount"),
+        _ => {
+            return Err(VerifyError::RequestUnreadable {
+                field: "mint amount",
+            })
+        }
+    };
+    let ix = Action::new(ACTION, KnownProgram::DataCredits, DC_MINT).sole(txs)?;
     account_is(&ix, DC_RECIPIENT_INDEX, recipient, ACTION, "recipient")?;
-    account_is(&ix, DC_MINT_OWNER_INDEX, owner, ACTION, "payer")
+    account_is(&ix, DC_MINT_OWNER_INDEX, owner, ACTION, "payer")?;
+    let args = args(&ix, ACTION)?;
+    assert_arg_amount(&args, set, amount.amount, ACTION)?;
+    assert_arg_unset(&args, unset, ACTION)
 }
 
 /// Refuse unless the transaction delegates `amount` DC to `router_key` on
@@ -313,6 +325,9 @@ pub fn assert_dc_mint(
 /// The router key is an argument rather than an account, so a substituted one
 /// resolves to a different escrow: the DC leaves the wallet and becomes
 /// spendable by someone else's router, and nothing here reverses it.
+///
+/// A memo is an SPL Memo instruction, which the builder adds when the request
+/// carries one, and it is refused: a caller must not request a memo.
 pub fn assert_dc_delegate(
     txs: &[VersionedTransaction],
     sub_dao: &Pubkey,
@@ -320,13 +335,7 @@ pub fn assert_dc_delegate(
     amount: u64,
 ) -> Result<(), VerifyError> {
     const ACTION: &str = "data-credits delegation";
-    let ix = Action {
-        name: ACTION,
-        program: KnownProgram::DataCredits,
-        methods: DC_DELEGATE,
-        setup: &[],
-    }
-    .sole(txs)?;
+    let ix = Action::new(ACTION, KnownProgram::DataCredits, DC_DELEGATE).sole(txs)?;
     account_is(&ix, DC_SUB_DAO_INDEX, sub_dao, ACTION, "sub-dao")?;
     let args = args(&ix, ACTION)?;
     let actual = args["router_key"]
@@ -340,7 +349,7 @@ pub fn assert_dc_delegate(
             actual: actual.to_string(),
         });
     }
-    assert_arg_amount(&args, amount, ACTION)
+    assert_arg_amount(&args, "amount", amount, ACTION)
 }
 
 /// Refuse unless the transaction burns `amount` DC held by `owner`, and does
@@ -351,29 +360,25 @@ pub fn assert_dc_burn(
     amount: u64,
 ) -> Result<(), VerifyError> {
     const ACTION: &str = "data-credits burn";
-    let ix = Action {
-        name: ACTION,
-        program: KnownProgram::DataCredits,
-        methods: DC_BURN,
-        setup: &[],
-    }
-    .sole(txs)?;
+    let ix = Action::new(ACTION, KnownProgram::DataCredits, DC_BURN).sole(txs)?;
     account_is(&ix, DC_BURN_OWNER_INDEX, owner, ACTION, "holder")?;
-    assert_arg_amount(&args(&ix, ACTION)?, amount, ACTION)
+    assert_arg_amount(&args(&ix, ACTION)?, "amount", amount, ACTION)
 }
 
+/// Refuse unless the amount argument `field` is `expected`.
 fn assert_arg_amount(
     args: &serde_json::Value,
+    field: &'static str,
     expected: u64,
     action: &'static str,
 ) -> Result<(), VerifyError> {
-    let actual = args["amount"]
+    let actual = args[field]
         .as_u64()
         .ok_or(VerifyError::ActionUnreadable { action })?;
     if actual != expected {
         return Err(VerifyError::ActionValue {
             action,
-            field: "amount",
+            field,
             expected: expected.to_string(),
             actual: actual.to_string(),
         });
@@ -381,31 +386,54 @@ fn assert_arg_amount(
     Ok(())
 }
 
-/// Refuse unless the transaction points a hotspot's rewards at `destination`,
-/// on `owner`'s authority, and does nothing else but create the recipient
-/// account that destination is kept on.
+/// Refuse if the optional argument `field` carries a value.
+fn assert_arg_unset(
+    args: &serde_json::Value,
+    field: &'static str,
+    action: &'static str,
+) -> Result<(), VerifyError> {
+    if args[field].is_null() {
+        Ok(())
+    } else {
+        Err(VerifyError::ActionUnrequested { action, field })
+    }
+}
+
+/// Refuse unless the transaction points `asset`'s `token` rewards at
+/// `destination`, on `owner`'s authority, and does nothing else but create the
+/// recipient account that destination is kept on.
+///
+/// The request names one lazy distributor, and the builder emits one update per
+/// lazy distributor, so a request naming several is refused.
 ///
 /// A substituted destination is the highest-value thing a builder can return:
 /// unlike a one-off transfer it is a standing redirect that keeps paying after
 /// the compromise is found, and undoing it needs a second on-chain action.
 pub fn assert_rewards_destination(
     txs: &[VersionedTransaction],
+    token: ClaimableToken,
+    asset: &Pubkey,
     owner: &Pubkey,
     destination: &Pubkey,
 ) -> Result<(), VerifyError> {
     const ACTION: &str = "rewards-destination update";
     let ix = Action {
-        name: ACTION,
-        program: KnownProgram::LazyDistributor,
-        methods: REWARDS_DESTINATION,
         setup: REWARDS_RECIPIENT_INIT,
+        ..Action::new(ACTION, KnownProgram::LazyDistributor, REWARDS_DESTINATION)
     }
     .sole(txs)?;
     account_is(&ix, DESTINATION_INDEX, destination, ACTION, "destination")?;
     account_is(&ix, DESTINATION_OWNER_INDEX, owner, ACTION, "authority")?;
+    let recipient = token.recipient_key(asset);
+    account_is(
+        &ix,
+        DESTINATION_RECIPIENT_INDEX,
+        &recipient,
+        ACTION,
+        "recipient",
+    )?;
     // A recipient is created at the payer's expense, so one created for any
-    // other hotspot is rent the caller did not ask to pay.
-    let recipient = ix.account(DESTINATION_RECIPIENT_INDEX)?;
+    // other asset is rent the caller did not ask to pay.
     find_methods(txs, KnownProgram::LazyDistributor, REWARDS_RECIPIENT_INIT)?
         .iter()
         .try_for_each(|init| {
@@ -430,13 +458,7 @@ pub fn assert_hotspot_issue(
     recipient: &Pubkey,
 ) -> Result<(), VerifyError> {
     const ACTION: &str = "hotspot issue";
-    let ix = Action {
-        name: ACTION,
-        program: KnownProgram::HeliumEntityManager,
-        methods: HOTSPOT_ISSUE,
-        setup: &[],
-    }
-    .sole(txs)?;
+    let ix = Action::new(ACTION, KnownProgram::HeliumEntityManager, HOTSPOT_ISSUE).sole(txs)?;
     account_is(
         &ix,
         ISSUE_KEY_TO_ASSET_INDEX,
@@ -445,6 +467,28 @@ pub fn assert_hotspot_issue(
         "key-to-asset",
     )?;
     account_is(&ix, ISSUE_RECIPIENT_INDEX, recipient, ACTION, "recipient")
+}
+
+/// The one `method` instruction of the hotspot-info program, alone, held to
+/// `hotspot`'s info account on `subdao` and to `owner`.
+fn sole_info_instruction<'t>(
+    txs: &'t [VersionedTransaction],
+    action: &'static str,
+    method: &str,
+    subdao: SubDao,
+    hotspot: &helium_crypto::PublicKey,
+    owner: &Pubkey,
+) -> Result<NamedInstruction<'t>, VerifyError> {
+    let ix = Action::new(action, KnownProgram::HeliumEntityManager, &[method]).sole(txs)?;
+    account_is(
+        &ix,
+        HOTSPOT_INFO_INDEX,
+        &subdao.info_key(hotspot),
+        action,
+        "hotspot info",
+    )?;
+    account_is(&ix, HOTSPOT_OWNER_INDEX, owner, action, "owner")?;
+    Ok(ix)
 }
 
 /// Refuse unless the transaction onboards the hotspot `request` names, to the
@@ -461,21 +505,7 @@ pub fn assert_hotspot_onboard(
     const ACTION: &str = "hotspot onboard";
     let subdao = SubDao::from(request.network);
     let hotspot = requested_hotspot(&request.hotspot_address)?;
-    let ix = Action {
-        name: ACTION,
-        program: KnownProgram::HeliumEntityManager,
-        methods: &[onboard_method(subdao)],
-        setup: &[],
-    }
-    .sole(txs)?;
-    account_is(
-        &ix,
-        HOTSPOT_INFO_INDEX,
-        &subdao.info_key(&hotspot),
-        ACTION,
-        "hotspot info",
-    )?;
-    account_is(&ix, HOTSPOT_OWNER_INDEX, owner, ACTION, "owner")?;
+    let ix = sole_info_instruction(txs, ACTION, onboard_method(subdao), subdao, &hotspot, owner)?;
     assert_asserted_location(&args(&ix, ACTION)?, request.lat, request.lng, ACTION)
 }
 
@@ -496,39 +526,20 @@ pub fn assert_hotspot_update(
     const ACTION: &str = "hotspot info update";
     let subdao = SubDao::from(request.device_type);
     let hotspot = requested_hotspot(&request.entity_pub_key)?;
-    let ix = Action {
-        name: ACTION,
-        program: KnownProgram::HeliumEntityManager,
-        methods: &[update_method(subdao)],
-        setup: &[],
-    }
-    .sole(txs)?;
-    account_is(
-        &ix,
-        HOTSPOT_INFO_INDEX,
-        &subdao.info_key(&hotspot),
-        ACTION,
-        "hotspot info",
-    )?;
-    account_is(&ix, HOTSPOT_OWNER_INDEX, owner, ACTION, "owner")?;
+    let ix = sole_info_instruction(txs, ACTION, update_method(subdao), subdao, &hotspot, owner)?;
     let args = args(&ix, ACTION)?;
     let (lat, lon) = request
         .location
         .map(|LatLng { lat, lng }| (Some(lat), Some(lng)))
         .unwrap_or_default();
     assert_asserted_location(&args, lat, lon, ACTION)?;
-    for (field, requested) in [
+    [
         ("gain", request.gain.is_some()),
         ("elevation", request.elevation.is_some()),
-    ] {
-        if !requested && !args[field].is_null() {
-            return Err(VerifyError::ActionUnrequested {
-                action: ACTION,
-                field,
-            });
-        }
-    }
-    Ok(())
+    ]
+    .into_iter()
+    .filter(|(_, requested)| !requested)
+    .try_for_each(|(field, _)| assert_arg_unset(&args, field, ACTION))
 }
 
 fn assert_asserted_location(
@@ -629,7 +640,9 @@ mod tests {
     const D_DC_DELEGATE: [u8; 8] = [154, 56, 226, 128, 162, 115, 226, 5];
     const D_DC_BURN: [u8; 8] = [129, 106, 43, 4, 52, 143, 102, 208];
     const D_UPDATE_IOT: [u8; 8] = [211, 235, 205, 29, 109, 86, 153, 39];
+    const D_UPDATE_MOBILE: [u8; 8] = [207, 104, 82, 157, 193, 229, 73, 153];
     const D_ONBOARD_IOT: [u8; 8] = [98, 179, 127, 51, 58, 191, 174, 188];
+    const D_ONBOARD_MOBILE: [u8; 8] = [30, 189, 229, 219, 123, 119, 62, 152];
     const D_ISSUE: [u8; 8] = [191, 96, 245, 46, 63, 73, 207, 17];
     const D_UPDATE_DESTINATION: [u8; 8] = [196, 237, 208, 178, 104, 7, 36, 14];
     const D_INIT_RECIPIENT: [u8; 8] = [216, 35, 51, 171, 152, 41, 62, 106];
@@ -669,13 +682,12 @@ mod tests {
         txn(accounts[0], &[ix(program, disc, body, accounts)])
     }
 
-    /// `tx`, with `extra` after the action's own instruction.
-    fn with(t: &VersionedTransaction, extra: Instruction) -> VersionedTransaction {
+    /// The instructions of a fixture transaction, and its payer.
+    fn parts(t: &VersionedTransaction) -> (Pubkey, Vec<Instruction>) {
         let VersionedMessage::Legacy(msg) = &t.message else {
             panic!("the fixtures build legacy messages");
         };
-        let payer = msg.account_keys[0];
-        let mut ixs: Vec<Instruction> = msg
+        let ixs = msg
             .instructions
             .iter()
             .map(|c| Instruction {
@@ -688,8 +700,29 @@ mod tests {
                 data: c.data.clone(),
             })
             .collect();
+        (msg.account_keys[0], ixs)
+    }
+
+    /// `t`, with `extra` after the action's own instruction.
+    fn with(t: &VersionedTransaction, extra: Instruction) -> VersionedTransaction {
+        let (payer, mut ixs) = parts(t);
         ixs.push(extra);
         txn(payer, &ixs)
+    }
+
+    /// `t`, with its instructions repeated: the action built twice in one
+    /// transaction.
+    fn doubled(t: &VersionedTransaction) -> VersionedTransaction {
+        let (payer, ixs) = parts(t);
+        txn(payer, &[ixs.clone(), ixs].concat())
+    }
+
+    /// Asserts `result` is an error matching `pattern`.
+    macro_rules! assert_refused {
+        ($result:expr, $pattern:pat) => {{
+            let err = $result.expect_err("the transaction must be refused");
+            assert!(matches!(err, $pattern), "{err}");
+        }};
     }
 
     /// A System Program `Transfer` of `lamports` from `from` to a fresh key.
@@ -762,9 +795,7 @@ mod tests {
         let w = Pubkey::new_unique();
         let t = Transfer::new(w, Pubkey::new_unique());
         let b = Burn::new(w);
-        let onboard = onboard_request(w, HOTSPOT, Some(LAT), Some(LON));
-        let update = update_request(w, HOTSPOT, Some((LAT, LON)), None, None);
-        let info = SubDao::Iot.info_key(&hotspot(HOTSPOT));
+        let asset = Pubkey::new_unique();
         type Check<'a> = Box<dyn Fn(&[VersionedTransaction]) -> Result<(), VerifyError> + 'a>;
         let checks: Vec<(&str, VersionedTransaction, Check)> = vec![
             (
@@ -778,6 +809,11 @@ mod tests {
                 Box::new(|txs| assert_asset_burn(txs, &b.asset(), &w)),
             ),
             (
+                "dc mint",
+                dc_mint_tx(w, w, Some(7), None),
+                Box::new(|txs| assert_dc_mint(txs, &w, &w, &hnt(7))),
+            ),
+            (
                 "dc delegate",
                 dc_delegate_tx(w, ROUTER, 500),
                 Box::new(|txs| assert_dc_delegate(txs, &w, ROUTER, 500)),
@@ -789,8 +825,8 @@ mod tests {
             ),
             (
                 "rewards destination",
-                destination_tx(w, w),
-                Box::new(|txs| assert_rewards_destination(txs, &w, &w)),
+                destination_tx(&asset, w, w),
+                Box::new(|txs| assert_rewards_destination(txs, TOKEN, &asset, &w, &w)),
             ),
             (
                 "hotspot issue",
@@ -799,13 +835,13 @@ mod tests {
             ),
             (
                 "hotspot onboard",
-                onboard_tx(info, w, Some(cell(LAT, LON))),
-                Box::new(|txs| assert_hotspot_onboard(txs, &w, &onboard)),
+                home_onboard_tx(w),
+                Box::new(|txs| assert_hotspot_onboard(txs, &w, &home_onboard_request(w))),
             ),
             (
                 "hotspot update",
-                update_tx(info, w, Some(cell(LAT, LON)), None, None),
-                Box::new(|txs| assert_hotspot_update(txs, &w, &update)),
+                home_update_tx(w),
+                Box::new(|txs| assert_hotspot_update(txs, &w, &home_update_request(w))),
             ),
         ];
         for (name, built, check) in checks {
@@ -830,6 +866,16 @@ mod tests {
     }
 
     #[test]
+    fn a_second_transaction_holding_only_compute_budget_is_refused() {
+        let t = Transfer::new(Pubkey::new_unique(), Pubkey::new_unique());
+        let budget = txn(t.owner, &[compute_unit_limit(200_000)]);
+        assert_refused!(
+            assert_asset_transfer(&[t.tx(), budget], &t.asset(), &t.owner, &t.recipient),
+            VerifyError::TransactionCount { found: 2 }
+        );
+    }
+
+    #[test]
     fn another_method_of_the_same_program_beside_the_action_is_refused() {
         let t = Transfer::new(Pubkey::new_unique(), Pubkey::new_unique());
         let burn = ix(
@@ -838,14 +884,9 @@ mod tests {
             &[],
             &[Pubkey::new_unique(), t.owner, t.owner],
         );
-        let err = assert_asset_transfer(&[with(&t.tx(), burn)], &t.asset(), &t.owner, &t.recipient)
-            .expect_err("a burn beside a transfer must be refused");
-        assert!(
-            matches!(
-                err,
-                VerifyError::UnexpectedInstruction { tag: Some(116), .. }
-            ),
-            "{err}"
+        assert_refused!(
+            assert_asset_transfer(&[with(&t.tx(), burn)], &t.asset(), &t.owner, &t.recipient),
+            VerifyError::UnexpectedInstruction { tag: Some(116), .. }
         );
     }
 
@@ -857,16 +898,14 @@ mod tests {
             accounts: vec![],
             data: vec![1, 2, 3],
         };
-        let err = assert_asset_transfer(
-            &[with(&t.tx(), unnamed)],
-            &t.asset(),
-            &t.owner,
-            &t.recipient,
-        )
-        .expect_err("an unnamed instruction must be refused");
-        assert!(
-            matches!(err, VerifyError::UnexpectedInstruction { tag: Some(1), .. }),
-            "{err}"
+        assert_refused!(
+            assert_asset_transfer(
+                &[with(&t.tx(), unnamed)],
+                &t.asset(),
+                &t.owner,
+                &t.recipient
+            ),
+            VerifyError::UnexpectedInstruction { tag: Some(1), .. }
         );
     }
 
@@ -890,7 +929,7 @@ mod tests {
         }
 
         fn asset(&self) -> Pubkey {
-            bubblegum_asset_id(&self.tree, self.nonce)
+            asset::id_for_leaf(&self.tree, self.nonce)
         }
 
         fn tx(&self) -> VersionedTransaction {
@@ -927,10 +966,10 @@ mod tests {
         let tree: Pubkey = "C9gqeeZZFMUFQBZ2X6MoFVn1sUhphkwQ4BKwGqktu9RR"
             .parse()
             .expect("a tree address");
-        let asset: Pubkey = "CHkA18nw3Ahw49qktAaURGhuWyZnRZsTWsHjHFt2NMqa"
+        let on_chain: Pubkey = "CHkA18nw3Ahw49qktAaURGhuWyZnRZsTWsHjHFt2NMqa"
             .parse()
             .expect("an asset address");
-        assert_eq!(bubblegum_asset_id(&tree, 141_495), asset);
+        assert_eq!(asset::id_for_leaf(&tree, 141_495), on_chain);
     }
 
     #[test]
@@ -943,34 +982,24 @@ mod tests {
     #[test]
     fn an_asset_transfer_elsewhere_is_refused() {
         let t = Transfer::new(Pubkey::new_unique(), Pubkey::new_unique());
-        let err = assert_asset_transfer(&[t.tx()], &t.asset(), &t.owner, &Pubkey::new_unique())
-            .expect_err("a substituted recipient must be refused");
-        assert!(
-            matches!(
-                err,
-                VerifyError::ActionAccount {
-                    role: "recipient",
-                    ..
-                }
-            ),
-            "{err}"
+        assert_refused!(
+            assert_asset_transfer(&[t.tx()], &t.asset(), &t.owner, &Pubkey::new_unique()),
+            VerifyError::ActionAccount {
+                role: "recipient",
+                ..
+            }
         );
     }
 
     #[test]
     fn an_asset_transfer_of_someone_elses_asset_is_refused() {
         let t = Transfer::new(Pubkey::new_unique(), Pubkey::new_unique());
-        let err = assert_asset_transfer(&[t.tx()], &t.asset(), &Pubkey::new_unique(), &t.recipient)
-            .expect_err("another owner's asset must be refused");
-        assert!(
-            matches!(
-                err,
-                VerifyError::ActionAccount {
-                    role: "current owner",
-                    ..
-                }
-            ),
-            "{err}"
+        assert_refused!(
+            assert_asset_transfer(&[t.tx()], &t.asset(), &Pubkey::new_unique(), &t.recipient),
+            VerifyError::ActionAccount {
+                role: "current owner",
+                ..
+            }
         );
     }
 
@@ -979,11 +1008,9 @@ mod tests {
         let t = Transfer::new(Pubkey::new_unique(), Pubkey::new_unique());
         let requested = t.asset();
         let moved = Transfer { nonce: 43, ..t };
-        let err = assert_asset_transfer(&[moved.tx()], &requested, &moved.owner, &moved.recipient)
-            .expect_err("another leaf must be refused");
-        assert!(
-            matches!(err, VerifyError::ActionAccount { role: "asset", .. }),
-            "{err}"
+        assert_refused!(
+            assert_asset_transfer(&[moved.tx()], &requested, &moved.owner, &moved.recipient),
+            VerifyError::ActionAccount { role: "asset", .. }
         );
     }
 
@@ -995,11 +1022,9 @@ mod tests {
             tree: Pubkey::new_unique(),
             ..t
         };
-        let err = assert_asset_transfer(&[moved.tx()], &requested, &moved.owner, &moved.recipient)
-            .expect_err("a leaf of another tree must be refused");
-        assert!(
-            matches!(err, VerifyError::ActionAccount { role: "asset", .. }),
-            "{err}"
+        assert_refused!(
+            assert_asset_transfer(&[moved.tx()], &requested, &moved.owner, &moved.recipient),
+            VerifyError::ActionAccount { role: "asset", .. }
         );
     }
 
@@ -1010,9 +1035,10 @@ mod tests {
         if let VersionedMessage::Legacy(msg) = &mut built.message {
             msg.instructions[0].accounts[TRANSFER_TREE_INDEX] = 99;
         }
-        let err = assert_asset_transfer(&[built], &t.asset(), &t.owner, &t.recipient)
-            .expect_err("an unreadable tree must be refused");
-        assert!(matches!(err, VerifyError::LookupTable { .. }), "{err}");
+        assert_refused!(
+            assert_asset_transfer(&[built], &t.asset(), &t.owner, &t.recipient),
+            VerifyError::LookupTable { .. }
+        );
     }
 
     #[test]
@@ -1021,30 +1047,37 @@ mod tests {
         let mut a = vec![Pubkey::new_unique(), t.owner, t.owner, t.recipient, t.tree];
         a.extend(filler(3));
         let built = tx(KnownProgram::Bubblegum, D_ASSET_TRANSFER, &[0, 1, 2], &a);
-        let err = assert_asset_transfer(&[built], &t.asset(), &t.owner, &t.recipient)
-            .expect_err("an unreadable leaf must be refused");
-        assert!(matches!(err, VerifyError::ActionUnreadable { .. }), "{err}");
-    }
-
-    #[test]
-    fn no_asset_transfer_at_all_is_refused() {
-        let (w, r) = (Pubkey::new_unique(), Pubkey::new_unique());
-        let err = assert_asset_transfer(&[], &Pubkey::new_unique(), &w, &r)
-            .expect_err("nothing built must be refused");
-        assert!(
-            matches!(err, VerifyError::ActionCount { found: 0, .. }),
-            "{err}"
+        assert_refused!(
+            assert_asset_transfer(&[built], &t.asset(), &t.owner, &t.recipient),
+            VerifyError::ActionUnreadable { .. }
         );
     }
 
     #[test]
-    fn a_second_asset_transfer_is_refused() {
+    fn no_transaction_at_all_is_refused() {
+        let (w, r) = (Pubkey::new_unique(), Pubkey::new_unique());
+        assert_refused!(
+            assert_asset_transfer(&[], &Pubkey::new_unique(), &w, &r),
+            VerifyError::TransactionCount { found: 0 }
+        );
+    }
+
+    #[test]
+    fn a_transaction_without_the_asset_transfer_is_refused() {
+        let (w, r) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let budget_only = txn(w, &[compute_unit_limit(200_000)]);
+        assert_refused!(
+            assert_asset_transfer(&[budget_only], &Pubkey::new_unique(), &w, &r),
+            VerifyError::ActionCount { found: 0, .. }
+        );
+    }
+
+    #[test]
+    fn a_second_asset_transfer_in_the_transaction_is_refused() {
         let t = Transfer::new(Pubkey::new_unique(), Pubkey::new_unique());
-        let err = assert_asset_transfer(&[t.tx(), t.tx()], &t.asset(), &t.owner, &t.recipient)
-            .expect_err("a batch must be refused");
-        assert!(
-            matches!(err, VerifyError::ActionCount { found: 2, .. }),
-            "{err}"
+        assert_refused!(
+            assert_asset_transfer(&[doubled(&t.tx())], &t.asset(), &t.owner, &t.recipient),
+            VerifyError::ActionCount { found: 2, .. }
         );
     }
 
@@ -1062,8 +1095,10 @@ mod tests {
     #[test]
     fn a_proposal_carrying_an_asset_transfer_is_refused() {
         let t = Transfer::new(Pubkey::new_unique(), Pubkey::new_unique());
-        let err = wrapped::asset_transfer(&[t.tx()]).expect_err("a proposal must wrap it");
-        assert!(matches!(err, VerifyError::ActionNotWrapped { .. }), "{err}");
+        assert_refused!(
+            wrapped::asset_transfer(&[t.tx()]),
+            VerifyError::ActionNotWrapped { .. }
+        );
         wrapped::asset_transfer(&[]).expect("a proposal that wraps its transfer");
     }
 
@@ -1085,7 +1120,7 @@ mod tests {
         }
 
         fn asset(&self) -> Pubkey {
-            bubblegum_asset_id(&self.tree, self.nonce)
+            asset::id_for_leaf(&self.tree, self.nonce)
         }
 
         fn tx(&self) -> VersionedTransaction {
@@ -1109,11 +1144,9 @@ mod tests {
     #[test]
     fn an_asset_burn_of_someone_elses_asset_is_refused() {
         let b = Burn::new(Pubkey::new_unique());
-        let err = assert_asset_burn(&[b.tx()], &b.asset(), &Pubkey::new_unique())
-            .expect_err("another owner's asset must be refused");
-        assert!(
-            matches!(err, VerifyError::ActionAccount { role: "owner", .. }),
-            "{err}"
+        assert_refused!(
+            assert_asset_burn(&[b.tx()], &b.asset(), &Pubkey::new_unique()),
+            VerifyError::ActionAccount { role: "owner", .. }
         );
     }
 
@@ -1122,73 +1155,150 @@ mod tests {
         let b = Burn::new(Pubkey::new_unique());
         let requested = b.asset();
         let other = Burn { nonce: 8, ..b };
-        let err = assert_asset_burn(&[other.tx()], &requested, &other.owner)
-            .expect_err("another leaf must be refused");
-        assert!(
-            matches!(err, VerifyError::ActionAccount { role: "asset", .. }),
-            "{err}"
+        assert_refused!(
+            assert_asset_burn(&[other.tx()], &requested, &other.owner),
+            VerifyError::ActionAccount { role: "asset", .. }
         );
     }
 
     #[test]
-    fn a_batch_burning_two_assets_is_refused() {
+    fn a_transaction_burning_two_assets_is_refused() {
         let b = Burn::new(Pubkey::new_unique());
-        let err = assert_asset_burn(&[b.tx(), b.tx()], &b.asset(), &b.owner)
-            .expect_err("a batch must be refused");
-        assert!(
-            matches!(err, VerifyError::ActionCount { found: 2, .. }),
-            "{err}"
+        assert_refused!(
+            assert_asset_burn(&[doubled(&b.tx())], &b.asset(), &b.owner),
+            VerifyError::ActionCount { found: 2, .. }
         );
     }
 
     #[test]
     fn a_proposal_carrying_an_asset_burn_is_refused() {
-        let err = wrapped::asset_burn(&[Burn::new(Pubkey::new_unique()).tx()])
-            .expect_err("a proposal must wrap it");
-        assert!(matches!(err, VerifyError::ActionNotWrapped { .. }), "{err}");
+        assert_refused!(
+            wrapped::asset_burn(&[Burn::new(Pubkey::new_unique()).tx()]),
+            VerifyError::ActionNotWrapped { .. }
+        );
     }
 
     // --- dc mint --------------------------------------------------------
 
-    fn dc_mint_tx(recipient: Pubkey, owner: Pubkey) -> VersionedTransaction {
+    /// A mint to `recipient` for `owner`, setting the HNT and DC amounts as given.
+    fn dc_mint_tx(
+        recipient: Pubkey,
+        owner: Pubkey,
+        hnt: Option<u64>,
+        dc: Option<u64>,
+    ) -> VersionedTransaction {
+        let mut body = Vec::new();
+        opt_u64(&mut body, hnt);
+        opt_u64(&mut body, dc);
         let mut a = filler(4);
         a.push(recipient);
         a.push(owner);
         a.extend(filler(2));
-        tx(KnownProgram::DataCredits, D_DC_MINT, &[], &a)
+        tx(KnownProgram::DataCredits, D_DC_MINT, &body, &a)
+    }
+
+    fn hnt(amount: u64) -> TokenAmount {
+        TokenAmount::from_u64(Token::Hnt, amount)
+    }
+
+    fn dc(amount: u64) -> TokenAmount {
+        TokenAmount::from_u64(Token::Dc, amount)
     }
 
     #[test]
-    fn a_dc_mint_to_the_requested_payee_is_accepted() {
+    fn a_dc_mint_of_the_requested_hnt_amount_to_the_requested_payee_is_accepted() {
         let (w, p) = (Pubkey::new_unique(), Pubkey::new_unique());
-        assert_dc_mint(&[dc_mint_tx(p, w)], &w, &p).expect("the requested mint");
+        assert_dc_mint(&[dc_mint_tx(p, w, Some(5), None)], &w, &p, &hnt(5))
+            .expect("the requested mint");
+    }
+
+    #[test]
+    fn a_dc_mint_of_the_requested_dc_amount_is_accepted() {
+        let (w, p) = (Pubkey::new_unique(), Pubkey::new_unique());
+        assert_dc_mint(&[dc_mint_tx(p, w, None, Some(5))], &w, &p, &dc(5))
+            .expect("the requested mint");
     }
 
     #[test]
     fn a_dc_mint_credited_elsewhere_is_refused() {
         let (w, p) = (Pubkey::new_unique(), Pubkey::new_unique());
-        let err = assert_dc_mint(&[dc_mint_tx(Pubkey::new_unique(), w)], &w, &p)
-            .expect_err("a substituted payee must be refused");
-        assert!(
-            matches!(
-                err,
-                VerifyError::ActionAccount {
-                    role: "recipient",
-                    ..
-                }
-            ),
-            "{err}"
+        let built = dc_mint_tx(Pubkey::new_unique(), w, Some(5), None);
+        assert_refused!(
+            assert_dc_mint(&[built], &w, &p, &hnt(5)),
+            VerifyError::ActionAccount {
+                role: "recipient",
+                ..
+            }
         );
     }
 
     #[test]
     fn a_dc_mint_paid_by_another_wallet_is_refused() {
         let (w, p) = (Pubkey::new_unique(), Pubkey::new_unique());
-        let err = assert_dc_mint(&[dc_mint_tx(p, Pubkey::new_unique())], &w, &p)
-            .expect_err("another payer must be refused");
-        assert!(
-            matches!(err, VerifyError::ActionAccount { role: "payer", .. }),
-            "{err}"
+        let built = dc_mint_tx(p, Pubkey::new_unique(), Some(5), None);
+        assert_refused!(
+            assert_dc_mint(&[built], &w, &p, &hnt(5)),
+            VerifyError::ActionAccount { role: "payer", .. }
+        );
+    }
+
+    #[test]
+    fn a_dc_mint_of_another_hnt_amount_is_refused() {
+        let (w, p) = (Pubkey::new_unique(), Pubkey::new_unique());
+        assert_refused!(
+            assert_dc_mint(&[dc_mint_tx(p, w, Some(9), None)], &w, &p, &hnt(5)),
+            VerifyError::ActionValue {
+                field: "hnt_amount",
+                ..
+            }
+        );
+    }
+
+    #[test]
+    fn a_dc_mint_of_another_dc_amount_is_refused() {
+        let (w, p) = (Pubkey::new_unique(), Pubkey::new_unique());
+        assert_refused!(
+            assert_dc_mint(&[dc_mint_tx(p, w, None, Some(9))], &w, &p, &dc(5)),
+            VerifyError::ActionValue {
+                field: "dc_amount",
+                ..
+            }
+        );
+    }
+
+    #[test]
+    fn a_dc_mint_also_setting_the_dc_amount_of_a_requested_hnt_amount_is_refused() {
+        let (w, p) = (Pubkey::new_unique(), Pubkey::new_unique());
+        assert_refused!(
+            assert_dc_mint(&[dc_mint_tx(p, w, Some(5), Some(9))], &w, &p, &hnt(5)),
+            VerifyError::ActionUnrequested {
+                field: "dc_amount",
+                ..
+            }
+        );
+    }
+
+    #[test]
+    fn a_dc_mint_also_setting_the_hnt_amount_of_a_requested_dc_amount_is_refused() {
+        let (w, p) = (Pubkey::new_unique(), Pubkey::new_unique());
+        assert_refused!(
+            assert_dc_mint(&[dc_mint_tx(p, w, Some(9), Some(5))], &w, &p, &dc(5)),
+            VerifyError::ActionUnrequested {
+                field: "hnt_amount",
+                ..
+            }
+        );
+    }
+
+    #[test]
+    fn a_dc_mint_requested_in_another_token_is_refused() {
+        let (w, p) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let sol = TokenAmount::from_u64(Token::Sol, 5);
+        assert_refused!(
+            assert_dc_mint(&[dc_mint_tx(p, w, Some(5), None)], &w, &p, &sol),
+            VerifyError::RequestUnreadable {
+                field: "mint amount"
+            }
         );
     }
 
@@ -1214,55 +1324,40 @@ mod tests {
     #[test]
     fn a_delegation_to_another_router_is_refused() {
         let sd = Pubkey::new_unique();
-        let err = assert_dc_delegate(&[dc_delegate_tx(sd, HOTSPOT, 500)], &sd, ROUTER, 500)
-            .expect_err("a substituted router must be refused");
-        assert!(
-            matches!(
-                err,
-                VerifyError::ActionValue {
-                    field: "router key",
-                    ..
-                }
-            ),
-            "{err}"
+        assert_refused!(
+            assert_dc_delegate(&[dc_delegate_tx(sd, HOTSPOT, 500)], &sd, ROUTER, 500),
+            VerifyError::ActionValue {
+                field: "router key",
+                ..
+            }
         );
     }
 
     #[test]
     fn a_delegation_of_another_amount_is_refused() {
         let sd = Pubkey::new_unique();
-        let err = assert_dc_delegate(&[dc_delegate_tx(sd, ROUTER, 999)], &sd, ROUTER, 500)
-            .expect_err("a substituted amount must be refused");
-        assert!(
-            matches!(
-                err,
-                VerifyError::ActionValue {
-                    field: "amount",
-                    ..
-                }
-            ),
-            "{err}"
+        assert_refused!(
+            assert_dc_delegate(&[dc_delegate_tx(sd, ROUTER, 999)], &sd, ROUTER, 500),
+            VerifyError::ActionValue {
+                field: "amount",
+                ..
+            }
         );
     }
 
     #[test]
     fn a_delegation_to_another_subdao_is_refused() {
-        let err = assert_dc_delegate(
-            &[dc_delegate_tx(Pubkey::new_unique(), ROUTER, 500)],
-            &Pubkey::new_unique(),
-            ROUTER,
-            500,
-        )
-        .expect_err("a substituted sub-dao must be refused");
-        assert!(
-            matches!(
-                err,
-                VerifyError::ActionAccount {
-                    role: "sub-dao",
-                    ..
-                }
+        assert_refused!(
+            assert_dc_delegate(
+                &[dc_delegate_tx(Pubkey::new_unique(), ROUTER, 500)],
+                &Pubkey::new_unique(),
+                ROUTER,
+                500,
             ),
-            "{err}"
+            VerifyError::ActionAccount {
+                role: "sub-dao",
+                ..
+            }
         );
     }
 
@@ -1274,9 +1369,10 @@ mod tests {
         a.push(sd);
         a.extend(filler(1));
         let t = tx(KnownProgram::DataCredits, D_DC_DELEGATE, &[0, 1, 2], &a);
-        let err = assert_dc_delegate(&[t], &sd, ROUTER, 500)
-            .expect_err("an undecodable delegation must be refused");
-        assert!(matches!(err, VerifyError::ActionUnreadable { .. }), "{err}");
+        assert_refused!(
+            assert_dc_delegate(&[t], &sd, ROUTER, 500),
+            VerifyError::ActionUnreadable { .. }
+        );
     }
 
     // --- dc burn --------------------------------------------------------
@@ -1302,28 +1398,21 @@ mod tests {
     #[test]
     fn a_dc_burn_of_another_amount_is_refused() {
         let w = Pubkey::new_unique();
-        let err = assert_dc_burn(&[dc_burn_tx(w, 9_999)], &w, 1_000)
-            .expect_err("a substituted amount must be refused");
-        assert!(
-            matches!(
-                err,
-                VerifyError::ActionValue {
-                    field: "amount",
-                    ..
-                }
-            ),
-            "{err}"
+        assert_refused!(
+            assert_dc_burn(&[dc_burn_tx(w, 9_999)], &w, 1_000),
+            VerifyError::ActionValue {
+                field: "amount",
+                ..
+            }
         );
     }
 
     #[test]
     fn a_dc_burn_of_another_wallets_credits_is_refused() {
         let w = Pubkey::new_unique();
-        let err = assert_dc_burn(&[dc_burn_tx(Pubkey::new_unique(), 1_000)], &w, 1_000)
-            .expect_err("another holder must be refused");
-        assert!(
-            matches!(err, VerifyError::ActionAccount { role: "holder", .. }),
-            "{err}"
+        assert_refused!(
+            assert_dc_burn(&[dc_burn_tx(Pubkey::new_unique(), 1_000)], &w, 1_000),
+            VerifyError::ActionAccount { role: "holder", .. }
         );
     }
 
@@ -1336,22 +1425,20 @@ mod tests {
 
     // --- rewards destination --------------------------------------------
 
-    /// An update naming `owner` and `destination`, on a recipient account that
-    /// is fixed per test so an initialization can name the same one.
-    fn destination_ix(recipient: Pubkey, owner: Pubkey, destination: Pubkey) -> Instruction {
+    const TOKEN: ClaimableToken = ClaimableToken::Iot;
+
+    /// An update of `asset`'s recipient account, naming `owner` and `destination`.
+    fn destination_ix(asset: &Pubkey, owner: Pubkey, destination: Pubkey) -> Instruction {
         ix(
             KnownProgram::LazyDistributor,
             D_UPDATE_DESTINATION,
             &[],
-            &[recipient, owner, destination],
+            &[TOKEN.recipient_key(asset), owner, destination],
         )
     }
 
-    fn destination_tx(owner: Pubkey, destination: Pubkey) -> VersionedTransaction {
-        txn(
-            owner,
-            &[destination_ix(Pubkey::new_unique(), owner, destination)],
-        )
+    fn destination_tx(asset: &Pubkey, owner: Pubkey, destination: Pubkey) -> VersionedTransaction {
+        txn(owner, &[destination_ix(asset, owner, destination)])
     }
 
     fn init_recipient_ix(payer: Pubkey, recipient: Pubkey) -> Instruction {
@@ -1362,25 +1449,18 @@ mod tests {
 
     #[test]
     fn the_requested_rewards_destination_is_accepted() {
-        let (w, d) = (Pubkey::new_unique(), Pubkey::new_unique());
-        assert_rewards_destination(&[destination_tx(w, d)], &w, &d)
+        let (w, d, a) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+        assert_rewards_destination(&[destination_tx(&a, w, d)], TOKEN, &a, &w, &d)
             .expect("the requested redirect");
     }
 
     #[test]
     fn a_rewards_destination_creating_its_own_recipient_is_accepted() {
-        let (w, d, r) = (
-            Pubkey::new_unique(),
-            Pubkey::new_unique(),
-            Pubkey::new_unique(),
-        );
-        let built = txn(w, &[init_recipient_ix(w, r), destination_ix(r, w, d)]);
-        assert_rewards_destination(&[built], &w, &d).expect("the recipient the update needs");
-    }
-
-    #[test]
-    fn a_rewards_destination_creating_another_recipient_is_refused() {
-        let (w, d, r) = (
+        let (w, d, a) = (
             Pubkey::new_unique(),
             Pubkey::new_unique(),
             Pubkey::new_unique(),
@@ -1388,55 +1468,94 @@ mod tests {
         let built = txn(
             w,
             &[
-                init_recipient_ix(w, Pubkey::new_unique()),
-                destination_ix(r, w, d),
+                init_recipient_ix(w, TOKEN.recipient_key(&a)),
+                destination_ix(&a, w, d),
             ],
         );
-        let err = assert_rewards_destination(&[built], &w, &d)
-            .expect_err("rent for another hotspot's recipient must be refused");
-        assert!(
-            matches!(
-                err,
-                VerifyError::ActionAccount {
-                    role: "initialized recipient",
-                    ..
-                }
-            ),
-            "{err}"
+        assert_rewards_destination(&[built], TOKEN, &a, &w, &d)
+            .expect("the recipient the update needs");
+    }
+
+    #[test]
+    fn a_rewards_destination_creating_another_recipient_is_refused() {
+        let (w, d, a) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+        let built = txn(
+            w,
+            &[
+                init_recipient_ix(w, TOKEN.recipient_key(&Pubkey::new_unique())),
+                destination_ix(&a, w, d),
+            ],
+        );
+        assert_refused!(
+            assert_rewards_destination(&[built], TOKEN, &a, &w, &d),
+            VerifyError::ActionAccount {
+                role: "initialized recipient",
+                ..
+            }
+        );
+    }
+
+    #[test]
+    fn a_rewards_destination_updating_another_assets_recipient_is_refused() {
+        let (w, d) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let built = destination_tx(&Pubkey::new_unique(), w, d);
+        assert_refused!(
+            assert_rewards_destination(&[built], TOKEN, &Pubkey::new_unique(), &w, &d),
+            VerifyError::ActionAccount {
+                role: "recipient",
+                ..
+            }
+        );
+    }
+
+    #[test]
+    fn a_rewards_destination_for_several_lazy_distributors_is_refused() {
+        let (w, d, a) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+        assert_refused!(
+            assert_rewards_destination(&[doubled(&destination_tx(&a, w, d))], TOKEN, &a, &w, &d),
+            VerifyError::ActionCount { found: 2, .. }
         );
     }
 
     #[test]
     fn a_redirected_rewards_destination_is_refused() {
-        let (w, d) = (Pubkey::new_unique(), Pubkey::new_unique());
-        let err = assert_rewards_destination(&[destination_tx(w, Pubkey::new_unique())], &w, &d)
-            .expect_err("a substituted destination must be refused");
-        assert!(
-            matches!(
-                err,
-                VerifyError::ActionAccount {
-                    role: "destination",
-                    ..
-                }
-            ),
-            "{err}"
+        let (w, d, a) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+        let built = destination_tx(&a, w, Pubkey::new_unique());
+        assert_refused!(
+            assert_rewards_destination(&[built], TOKEN, &a, &w, &d),
+            VerifyError::ActionAccount {
+                role: "destination",
+                ..
+            }
         );
     }
 
     #[test]
     fn a_rewards_redirect_authorized_by_another_wallet_is_refused() {
-        let (w, d) = (Pubkey::new_unique(), Pubkey::new_unique());
-        let err = assert_rewards_destination(&[destination_tx(Pubkey::new_unique(), d)], &w, &d)
-            .expect_err("another authority must be refused");
-        assert!(
-            matches!(
-                err,
-                VerifyError::ActionAccount {
-                    role: "authority",
-                    ..
-                }
-            ),
-            "{err}"
+        let (w, d, a) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+        let built = destination_tx(&a, Pubkey::new_unique(), d);
+        assert_refused!(
+            assert_rewards_destination(&[built], TOKEN, &a, &w, &d),
+            VerifyError::ActionAccount {
+                role: "authority",
+                ..
+            }
         );
     }
 
@@ -1461,38 +1580,28 @@ mod tests {
     fn a_hotspot_issued_elsewhere_is_refused() {
         let w = Pubkey::new_unique();
         let h = hotspot(HOTSPOT);
-        let err = assert_hotspot_issue(&[issue_tx(&h, Pubkey::new_unique())], &h, &w)
-            .expect_err("a substituted recipient must be refused");
-        assert!(
-            matches!(
-                err,
-                VerifyError::ActionAccount {
-                    role: "recipient",
-                    ..
-                }
-            ),
-            "{err}"
+        assert_refused!(
+            assert_hotspot_issue(&[issue_tx(&h, Pubkey::new_unique())], &h, &w),
+            VerifyError::ActionAccount {
+                role: "recipient",
+                ..
+            }
         );
     }
 
     #[test]
     fn another_hotspot_issued_is_refused() {
         let w = Pubkey::new_unique();
-        let err = assert_hotspot_issue(
-            &[issue_tx(&hotspot(OTHER_HOTSPOT), w)],
-            &hotspot(HOTSPOT),
-            &w,
-        )
-        .expect_err("another hotspot must be refused");
-        assert!(
-            matches!(
-                err,
-                VerifyError::ActionAccount {
-                    role: "key-to-asset",
-                    ..
-                }
+        assert_refused!(
+            assert_hotspot_issue(
+                &[issue_tx(&hotspot(OTHER_HOTSPOT), w)],
+                &hotspot(HOTSPOT),
+                &w
             ),
-            "{err}"
+            VerifyError::ActionAccount {
+                role: "key-to-asset",
+                ..
+            }
         );
     }
 
@@ -1529,13 +1638,55 @@ mod tests {
         SubDao::Iot.info_key(&hotspot(key))
     }
 
+    /// An IoT onboard of `HOTSPOT` for `owner` at the location of `LAT`, `LON`,
+    /// and the request that asks for it.
+    fn home_onboard_tx(owner: Pubkey) -> VersionedTransaction {
+        onboard_tx(iot_info(HOTSPOT), owner, Some(cell(LAT, LON)))
+    }
+
+    fn home_onboard_request(owner: Pubkey) -> OnboardDataOnlyHotspotRequest {
+        onboard_request(owner, HOTSPOT, Some(LAT), Some(LON))
+    }
+
+    /// A Mobile onboard: no elevation or gain follow the location.
+    fn mobile_onboard_tx(
+        info: Pubkey,
+        owner: Pubkey,
+        location: Option<u64>,
+    ) -> VersionedTransaction {
+        let mut body = vec![0u8; 32 * 3];
+        body.extend_from_slice(&0u32.to_le_bytes());
+        opt_u64(&mut body, location);
+        let mut a = filler(2);
+        a.push(info);
+        a.push(owner);
+        tx(
+            KnownProgram::HeliumEntityManager,
+            D_ONBOARD_MOBILE,
+            &body,
+            &a,
+        )
+    }
+
     #[test]
     fn an_onboard_at_the_asserted_location_is_accepted() {
         let w = Pubkey::new_unique();
+        assert_hotspot_onboard(&[home_onboard_tx(w)], &w, &home_onboard_request(w))
+            .expect("the asserted location");
+    }
+
+    #[test]
+    fn a_mobile_onboard_at_the_asserted_location_is_accepted() {
+        let w = Pubkey::new_unique();
+        let info = SubDao::Mobile.info_key(&hotspot(HOTSPOT));
+        let request = OnboardDataOnlyHotspotRequest {
+            network: DataOnlyNetwork::Mobile,
+            ..home_onboard_request(w)
+        };
         assert_hotspot_onboard(
-            &[onboard_tx(iot_info(HOTSPOT), w, Some(cell(LAT, LON)))],
+            &[mobile_onboard_tx(info, w, Some(cell(LAT, LON)))],
             &w,
-            &onboard_request(w, HOTSPOT, Some(LAT), Some(LON)),
+            &request,
         )
         .expect("the asserted location");
     }
@@ -1543,65 +1694,39 @@ mod tests {
     #[test]
     fn an_onboard_at_another_location_is_refused() {
         let w = Pubkey::new_unique();
-        let err = assert_hotspot_onboard(
-            &[onboard_tx(
-                iot_info(HOTSPOT),
-                w,
-                Some(cell(51.5074, -0.1278)),
-            )],
-            &w,
-            &onboard_request(w, HOTSPOT, Some(LAT), Some(LON)),
-        )
-        .expect_err("a substituted location must be refused");
-        assert!(
-            matches!(
-                err,
-                VerifyError::ActionValue {
-                    field: "location",
-                    ..
-                }
-            ),
-            "{err}"
+        let built = onboard_tx(iot_info(HOTSPOT), w, Some(cell(51.5074, -0.1278)));
+        assert_refused!(
+            assert_hotspot_onboard(&[built], &w, &home_onboard_request(w)),
+            VerifyError::ActionValue {
+                field: "location",
+                ..
+            }
         );
     }
 
     #[test]
     fn an_onboard_for_another_owner_is_refused() {
         let w = Pubkey::new_unique();
-        let err = assert_hotspot_onboard(
-            &[onboard_tx(
-                iot_info(HOTSPOT),
-                Pubkey::new_unique(),
-                Some(cell(LAT, LON)),
-            )],
-            &w,
-            &onboard_request(w, HOTSPOT, Some(LAT), Some(LON)),
-        )
-        .expect_err("another owner must be refused");
-        assert!(
-            matches!(err, VerifyError::ActionAccount { role: "owner", .. }),
-            "{err}"
+        assert_refused!(
+            assert_hotspot_onboard(
+                &[home_onboard_tx(Pubkey::new_unique())],
+                &w,
+                &home_onboard_request(w)
+            ),
+            VerifyError::ActionAccount { role: "owner", .. }
         );
     }
 
     #[test]
     fn an_onboard_of_another_hotspot_is_refused() {
         let w = Pubkey::new_unique();
-        let err = assert_hotspot_onboard(
-            &[onboard_tx(iot_info(OTHER_HOTSPOT), w, Some(cell(LAT, LON)))],
-            &w,
-            &onboard_request(w, HOTSPOT, Some(LAT), Some(LON)),
-        )
-        .expect_err("another hotspot must be refused");
-        assert!(
-            matches!(
-                err,
-                VerifyError::ActionAccount {
-                    role: "hotspot info",
-                    ..
-                }
-            ),
-            "{err}"
+        let built = onboard_tx(iot_info(OTHER_HOTSPOT), w, Some(cell(LAT, LON)));
+        assert_refused!(
+            assert_hotspot_onboard(&[built], &w, &home_onboard_request(w)),
+            VerifyError::ActionAccount {
+                role: "hotspot info",
+                ..
+            }
         );
     }
 
@@ -1610,53 +1735,40 @@ mod tests {
         let w = Pubkey::new_unique();
         let mobile = OnboardDataOnlyHotspotRequest {
             network: DataOnlyNetwork::Mobile,
-            ..onboard_request(w, HOTSPOT, Some(LAT), Some(LON))
+            ..home_onboard_request(w)
         };
-        let err = assert_hotspot_onboard(
-            &[onboard_tx(iot_info(HOTSPOT), w, Some(cell(LAT, LON)))],
-            &w,
-            &mobile,
-        )
-        .expect_err("an IoT onboard for a Mobile request must be refused");
-        assert!(
-            matches!(err, VerifyError::UnexpectedInstruction { .. }),
-            "{err}"
+        assert_refused!(
+            assert_hotspot_onboard(&[home_onboard_tx(w)], &w, &mobile),
+            VerifyError::UnexpectedInstruction { .. }
         );
     }
 
     #[test]
     fn an_onboard_request_naming_no_readable_hotspot_is_refused() {
         let w = Pubkey::new_unique();
-        let err = assert_hotspot_onboard(
-            &[onboard_tx(iot_info(HOTSPOT), w, Some(cell(LAT, LON)))],
-            &w,
-            &onboard_request(w, "not-a-key", Some(LAT), Some(LON)),
-        )
-        .expect_err("an unreadable hotspot must be refused");
-        assert!(
-            matches!(err, VerifyError::RequestUnreadable { .. }),
-            "{err}"
+        assert_refused!(
+            assert_hotspot_onboard(
+                &[home_onboard_tx(w)],
+                &w,
+                &onboard_request(w, "not-a-key", Some(LAT), Some(LON))
+            ),
+            VerifyError::RequestUnreadable { .. }
         );
     }
 
     #[test]
     fn an_onboard_asserting_an_unrequested_location_is_refused() {
         let w = Pubkey::new_unique();
-        let err = assert_hotspot_onboard(
-            &[onboard_tx(iot_info(HOTSPOT), w, Some(cell(LAT, LON)))],
-            &w,
-            &onboard_request(w, HOTSPOT, None, None),
-        )
-        .expect_err("an unrequested assertion must be refused");
-        assert!(
-            matches!(
-                err,
-                VerifyError::ActionValue {
-                    field: "location",
-                    ..
-                }
+        assert_refused!(
+            assert_hotspot_onboard(
+                &[home_onboard_tx(w)],
+                &w,
+                &onboard_request(w, HOTSPOT, None, None)
             ),
-            "{err}"
+            VerifyError::ActionValue {
+                field: "location",
+                ..
+            }
         );
     }
 
@@ -1699,19 +1811,57 @@ mod tests {
         tx(KnownProgram::HeliumEntityManager, D_UPDATE_IOT, &body, &a)
     }
 
+    /// An IoT update of `HOTSPOT` for `owner` to the location of `LAT`, `LON`
+    /// with no gain or elevation, and the request that asks for it.
+    fn home_update_tx(owner: Pubkey) -> VersionedTransaction {
+        update_tx(iot_info(HOTSPOT), owner, Some(cell(LAT, LON)), None, None)
+    }
+
+    fn home_update_request(owner: Pubkey) -> UpdateInfoRequest {
+        update_request(owner, HOTSPOT, Some((LAT, LON)), None, None)
+    }
+
+    /// A Mobile update: the location, with no gain or elevation to set.
+    fn mobile_update_tx(
+        info: Pubkey,
+        owner: Pubkey,
+        location: Option<u64>,
+    ) -> VersionedTransaction {
+        let mut body = Vec::new();
+        opt_u64(&mut body, location);
+        body.extend_from_slice(&[0u8; 32 * 3]);
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body.push(0); // deployment info
+        let mut a = filler(2);
+        a.push(info);
+        a.push(owner);
+        tx(
+            KnownProgram::HeliumEntityManager,
+            D_UPDATE_MOBILE,
+            &body,
+            &a,
+        )
+    }
+
     #[test]
     fn the_requested_hotspot_update_is_accepted() {
         let w = Pubkey::new_unique();
+        assert_hotspot_update(&[home_update_tx(w)], &w, &home_update_request(w))
+            .expect("the requested assertion");
+    }
+
+    #[test]
+    fn the_requested_mobile_hotspot_update_is_accepted() {
+        let w = Pubkey::new_unique();
+        let info = SubDao::Mobile.info_key(&hotspot(HOTSPOT));
+        let request = UpdateInfoRequest {
+            device_type: DeviceType::Mobile,
+            ..home_update_request(w)
+        };
         assert_hotspot_update(
-            &[update_tx(
-                iot_info(HOTSPOT),
-                w,
-                Some(cell(LAT, LON)),
-                None,
-                None,
-            )],
+            &[mobile_update_tx(info, w, Some(cell(LAT, LON)))],
             &w,
-            &update_request(w, HOTSPOT, Some((LAT, LON)), None, None),
+            &request,
         )
         .expect("the requested assertion");
     }
@@ -1719,75 +1869,46 @@ mod tests {
     #[test]
     fn an_update_at_another_location_is_refused() {
         let w = Pubkey::new_unique();
-        let err = assert_hotspot_update(
-            &[update_tx(
-                iot_info(HOTSPOT),
-                w,
-                Some(cell(51.5074, -0.1278)),
-                None,
-                None,
-            )],
-            &w,
-            &update_request(w, HOTSPOT, Some((LAT, LON)), None, None),
-        )
-        .expect_err("a substituted location must be refused");
-        assert!(
-            matches!(
-                err,
-                VerifyError::ActionValue {
-                    field: "location",
-                    ..
-                }
-            ),
-            "{err}"
+        let built = update_tx(
+            iot_info(HOTSPOT),
+            w,
+            Some(cell(51.5074, -0.1278)),
+            None,
+            None,
+        );
+        assert_refused!(
+            assert_hotspot_update(&[built], &w, &home_update_request(w)),
+            VerifyError::ActionValue {
+                field: "location",
+                ..
+            }
         );
     }
 
     #[test]
     fn an_update_setting_a_gain_that_was_not_requested_is_refused() {
         let w = Pubkey::new_unique();
-        let err = assert_hotspot_update(
-            &[update_tx(
-                iot_info(HOTSPOT),
-                w,
-                Some(cell(LAT, LON)),
-                None,
-                Some(30),
-            )],
-            &w,
-            &update_request(w, HOTSPOT, Some((LAT, LON)), None, None),
-        )
-        .expect_err("an unrequested gain must be refused");
-        assert!(
-            matches!(err, VerifyError::ActionUnrequested { field: "gain", .. }),
-            "{err}"
+        let built = update_tx(iot_info(HOTSPOT), w, Some(cell(LAT, LON)), None, Some(30));
+        assert_refused!(
+            assert_hotspot_update(&[built], &w, &home_update_request(w)),
+            VerifyError::ActionUnrequested { field: "gain", .. }
         );
     }
 
     #[test]
     fn an_update_setting_an_elevation_that_was_not_requested_is_refused() {
         let w = Pubkey::new_unique();
-        let err = assert_hotspot_update(
-            &[update_tx(
-                iot_info(HOTSPOT),
-                w,
-                Some(cell(LAT, LON)),
-                Some(10),
-                None,
-            )],
-            &w,
-            &update_request(w, HOTSPOT, Some((LAT, LON)), Some(3.0), None),
-        )
-        .expect_err("an unrequested elevation must be refused");
-        assert!(
-            matches!(
-                err,
-                VerifyError::ActionUnrequested {
-                    field: "elevation",
-                    ..
-                }
+        let built = update_tx(iot_info(HOTSPOT), w, Some(cell(LAT, LON)), Some(10), None);
+        assert_refused!(
+            assert_hotspot_update(
+                &[built],
+                &w,
+                &update_request(w, HOTSPOT, Some((LAT, LON)), Some(3.0), None)
             ),
-            "{err}"
+            VerifyError::ActionUnrequested {
+                field: "elevation",
+                ..
+            }
         );
     }
 
@@ -1795,14 +1916,9 @@ mod tests {
     fn an_update_setting_a_gain_that_was_requested_is_accepted() {
         // The value is the service's to convert; only its presence is checked.
         let w = Pubkey::new_unique();
+        let built = update_tx(iot_info(HOTSPOT), w, Some(cell(LAT, LON)), None, Some(30));
         assert_hotspot_update(
-            &[update_tx(
-                iot_info(HOTSPOT),
-                w,
-                Some(cell(LAT, LON)),
-                None,
-                Some(30),
-            )],
+            &[built],
             &w,
             &update_request(w, HOTSPOT, Some((LAT, LON)), Some(3.0), None),
         )
@@ -1812,48 +1928,26 @@ mod tests {
     #[test]
     fn an_update_for_another_owner_is_refused() {
         let w = Pubkey::new_unique();
-        let err = assert_hotspot_update(
-            &[update_tx(
-                iot_info(HOTSPOT),
-                Pubkey::new_unique(),
-                Some(cell(LAT, LON)),
-                None,
-                None,
-            )],
-            &w,
-            &update_request(w, HOTSPOT, Some((LAT, LON)), None, None),
-        )
-        .expect_err("another owner must be refused");
-        assert!(
-            matches!(err, VerifyError::ActionAccount { role: "owner", .. }),
-            "{err}"
+        assert_refused!(
+            assert_hotspot_update(
+                &[home_update_tx(Pubkey::new_unique())],
+                &w,
+                &home_update_request(w)
+            ),
+            VerifyError::ActionAccount { role: "owner", .. }
         );
     }
 
     #[test]
     fn an_update_of_another_hotspot_is_refused() {
         let w = Pubkey::new_unique();
-        let err = assert_hotspot_update(
-            &[update_tx(
-                iot_info(OTHER_HOTSPOT),
-                w,
-                Some(cell(LAT, LON)),
-                None,
-                None,
-            )],
-            &w,
-            &update_request(w, HOTSPOT, Some((LAT, LON)), None, None),
-        )
-        .expect_err("another hotspot must be refused");
-        assert!(
-            matches!(
-                err,
-                VerifyError::ActionAccount {
-                    role: "hotspot info",
-                    ..
-                }
-            ),
-            "{err}"
+        let built = update_tx(iot_info(OTHER_HOTSPOT), w, Some(cell(LAT, LON)), None, None);
+        assert_refused!(
+            assert_hotspot_update(&[built], &w, &home_update_request(w)),
+            VerifyError::ActionAccount {
+                role: "hotspot info",
+                ..
+            }
         );
     }
 
@@ -1862,39 +1956,20 @@ mod tests {
         let w = Pubkey::new_unique();
         let mobile = UpdateInfoRequest {
             device_type: DeviceType::Mobile,
-            ..update_request(w, HOTSPOT, Some((LAT, LON)), None, None)
+            ..home_update_request(w)
         };
-        let err = assert_hotspot_update(
-            &[update_tx(
-                iot_info(HOTSPOT),
-                w,
-                Some(cell(LAT, LON)),
-                None,
-                None,
-            )],
-            &w,
-            &mobile,
-        )
-        .expect_err("an IoT update for a Mobile request must be refused");
-        assert!(
-            matches!(err, VerifyError::UnexpectedInstruction { .. }),
-            "{err}"
+        assert_refused!(
+            assert_hotspot_update(&[home_update_tx(w)], &w, &mobile),
+            VerifyError::UnexpectedInstruction { .. }
         );
     }
 
     #[test]
-    fn a_second_update_is_refused() {
+    fn a_second_update_in_the_transaction_is_refused() {
         let w = Pubkey::new_unique();
-        let t = update_tx(iot_info(HOTSPOT), w, Some(cell(LAT, LON)), None, None);
-        let err = assert_hotspot_update(
-            &[t.clone(), t],
-            &w,
-            &update_request(w, HOTSPOT, Some((LAT, LON)), None, None),
-        )
-        .expect_err("a batch must be refused");
-        assert!(
-            matches!(err, VerifyError::ActionCount { found: 2, .. }),
-            "{err}"
+        assert_refused!(
+            assert_hotspot_update(&[doubled(&home_update_tx(w))], &w, &home_update_request(w)),
+            VerifyError::ActionCount { found: 2, .. }
         );
     }
 }

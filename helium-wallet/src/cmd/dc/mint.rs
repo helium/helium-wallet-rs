@@ -63,6 +63,7 @@ impl Cmd {
             &response.decode_transactions()?,
             &wallet,
             &self.payee.unwrap_or(wallet),
+            &amount,
         )?;
         print_json(
             &self

@@ -173,6 +173,16 @@ pub fn bubblegum_signer() -> Pubkey {
     bubblegum_signer
 }
 
+/// Derives the id Bubblegum gives the asset at leaf `nonce` of `tree`: the
+/// "asset" seed, the tree and the little-endian nonce, under the Bubblegum program.
+pub fn id_for_leaf(tree: &Pubkey, nonce: u64) -> Pubkey {
+    let (id, _bump) = Pubkey::find_program_address(
+        &[b"asset", tree.as_ref(), &nonce.to_le_bytes()],
+        &bubblegum::ID,
+    );
+    id
+}
+
 /// Utilities for determining Merkle tree canopy heights, used to trim proof sizes.
 pub mod canopy {
     use super::*;

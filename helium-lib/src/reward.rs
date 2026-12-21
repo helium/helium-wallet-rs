@@ -91,19 +91,23 @@ impl ClaimableToken {
         );
         key
     }
-    pub fn recipient_key_from_kta(
-        &self,
-        kta: &helium_entity_manager::accounts::KeyToAssetV0,
-    ) -> Pubkey {
+    /// The recipient account that keeps where `asset`'s rewards for this token go.
+    pub fn recipient_key(&self, asset: &Pubkey) -> Pubkey {
         let (key, _) = Pubkey::find_program_address(
             &[
                 b"recipient",
                 self.lazy_distributor_key().as_ref(),
-                kta.asset.as_ref(),
+                asset.as_ref(),
             ],
             &lazy_distributor::ID,
         );
         key
+    }
+    pub fn recipient_key_from_kta(
+        &self,
+        kta: &helium_entity_manager::accounts::KeyToAssetV0,
+    ) -> Pubkey {
+        self.recipient_key(&kta.asset)
     }
 }
 
@@ -494,4 +498,31 @@ fn value_to_token_amount(
     };
 
     Ok(TokenAmount::from_u64(token, value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The seeds as the lazy distributor program declares them, written out
+    /// rather than read from `lazy_distributor_key`, so a reordered seed fails here.
+    #[test]
+    fn a_recipient_key_is_derived_as_on_chain() {
+        let asset = Pubkey::new_unique();
+        for token in [
+            ClaimableToken::Iot,
+            ClaimableToken::Mobile,
+            ClaimableToken::Hnt,
+        ] {
+            let (distributor, _) = Pubkey::find_program_address(
+                &[b"lazy_distributor", token.mint().as_ref()],
+                &lazy_distributor::ID,
+            );
+            let (recipient, _) = Pubkey::find_program_address(
+                &[b"recipient", distributor.as_ref(), asset.as_ref()],
+                &lazy_distributor::ID,
+            );
+            assert_eq!(token.recipient_key(&asset), recipient, "{token}");
+        }
+    }
 }

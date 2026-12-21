@@ -59,6 +59,14 @@ pub fn from_str(str: &str, encoding: KeySerialization) -> Result<Vec<u8>, Decode
     Ok(entity_key)
 }
 
+/// The entity key the blockchain-api reads from a request's hotspot key: base58
+/// when the string decodes as base58, its UTF-8 bytes otherwise.
+pub fn from_api_str(key: &str) -> Vec<u8> {
+    bs58::decode(key)
+        .into_vec()
+        .unwrap_or_else(|_| key.as_entity_key())
+}
+
 /// Encoding format for entity keys (base58 or UTF-8).
 #[derive(Debug, Clone, serde::Serialize, Copy, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
@@ -123,5 +131,21 @@ impl From<&helium_crypto::PublicKey> for EncodedEntityKey {
 impl AsRef<EncodedEntityKey> for EncodedEntityKey {
     fn as_ref(&self) -> &EncodedEntityKey {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_api_key_that_is_base58_reads_as_its_decoded_bytes() {
+        assert_eq!(from_api_str("2NEpo7TZRRrLZSi2U"), b"Hello World!");
+    }
+
+    #[test]
+    fn an_api_key_that_is_not_base58_reads_as_its_utf8_bytes() {
+        // '-' and '0' are outside the base58 alphabet.
+        assert_eq!(from_api_str("not-a-key-0"), b"not-a-key-0");
     }
 }

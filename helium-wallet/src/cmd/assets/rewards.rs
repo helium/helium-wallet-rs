@@ -1,3 +1,4 @@
+use super::requested_asset;
 use crate::cmd::*;
 use helium_lib::{
     blockchain_api::types::UpdateRewardsDestinationRequest, entity_key, keypair::Signer, reward,
@@ -133,7 +134,13 @@ impl RecipientInitCmd {
         // Initializing points rewards at this wallet, so it is the same
         // standing redirect the update path sets and is held to the same check.
         let wallet = signer.pubkey();
-        verify::assert_rewards_destination(&response.decode_transactions()?, &wallet, &wallet)?;
+        verify::assert_rewards_destination(
+            &response.decode_transactions()?,
+            self.token,
+            &requested_asset(&self.entity_key).await?,
+            &wallet,
+            &wallet,
+        )?;
         print_json(
             &self
                 .commit
@@ -186,6 +193,8 @@ impl RecipientUpdateCmd {
             .await?;
         verify::assert_rewards_destination(
             &response.decode_transactions()?,
+            self.token,
+            &requested_asset(&self.entity_key).await?,
             &signer.pubkey(),
             &self.destination,
         )?;

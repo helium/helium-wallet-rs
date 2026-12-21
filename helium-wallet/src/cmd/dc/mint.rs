@@ -42,8 +42,6 @@ impl Cmd {
 
         // The API takes either the DC or the HNT amount; `amount` already
         // carries the value in the correct base unit for whichever was given.
-        // (Minting has no Squads propose mode: it needs a fresh Pyth price in
-        // the same transaction, which a deferred proposal can't provide.)
         let (dc_amount, hnt_amount) = match amount.token {
             Token::Dc => (Some(amount.amount.to_string()), None),
             Token::Hnt => (None, Some(amount.amount.to_string())),
@@ -63,6 +61,7 @@ impl Cmd {
             &response.decode_transactions()?,
             &wallet,
             &self.payee.unwrap_or(wallet),
+            &amount,
         )?;
         print_json(
             &self

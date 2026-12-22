@@ -114,6 +114,7 @@ use solana_transaction_status::{
 use std::{
     collections::{BTreeSet, HashMap},
     future::Future,
+    num::ParseIntError,
     time::Duration,
 };
 
@@ -259,7 +260,10 @@ pub enum SwapRefusal {
     #[error("swap refused: quote minimum output {threshold} is below the requested minimum {min_output}")]
     ThresholdBelowMinimum { threshold: u64, min_output: u64 },
     #[error("swap refused: quote {field} is missing or malformed")]
-    QuoteMalformed { field: &'static str },
+    QuoteMalformed {
+        field: &'static str,
+        source: ParseIntError,
+    },
     #[error("swap refused: quote minimum output {threshold} is below {min_out}, the least {slippage_bps} bps of slippage allows on {out_amount}")]
     ThresholdBelowSlippage {
         threshold: u64,
@@ -625,7 +629,7 @@ pub(crate) fn check_quote(quote: &SwapQuote, request: &SwapTerms) -> Result<u64,
     fn amount(field: &'static str, value: &str) -> Result<u64, SwapRefusal> {
         value
             .parse()
-            .map_err(|_| SwapRefusal::QuoteMalformed { field })
+            .map_err(|source| SwapRefusal::QuoteMalformed { field, source })
     }
 
     same(
@@ -1664,12 +1668,16 @@ pub(crate) mod tests {
         assert!(matches!(
             check_quote(&quote, &request),
             Err(SwapRefusal::QuoteMalformed {
-                field: "otherAmountThreshold"
+                field: "otherAmountThreshold",
+                ..
             })
         ));
         assert!(matches!(
             quote_field(|quote, _| quote.out_amount = "lots".to_string()),
-            SwapRefusal::QuoteMalformed { field: "outAmount" }
+            SwapRefusal::QuoteMalformed {
+                field: "outAmount",
+                ..
+            }
         ));
     }
 

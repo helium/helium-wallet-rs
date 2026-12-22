@@ -1244,9 +1244,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_swap_over_the_priority_fee_cap_is_refused_before_signing() {
-        use helium_lib::solana_sdk::{
-            compute_budget::ComputeBudgetInstruction,
-            message::{Message, VersionedMessage},
+        use helium_lib::{
+            solana_sdk::{
+                compute_budget::ComputeBudgetInstruction,
+                message::{Message, VersionedMessage},
+            },
+            verify::{EnvelopeError, VerifyError},
         };
         let (opts, api, rpc, data, _) = swap_commit_fixture(true);
         // About a whole SOL in priority fee, far past the cap.
@@ -1269,10 +1272,8 @@ mod tests {
             .expect_err("the fee is over the cap");
         assert!(
             matches!(
-                err.downcast_ref::<verify::VerifyError>(),
-                Some(verify::VerifyError::Envelope(
-                    verify::EnvelopeError::PriorityFee { .. }
-                ))
+                err.downcast_ref::<VerifyError>(),
+                Some(VerifyError::Envelope(EnvelopeError::PriorityFee { .. }))
             ),
             "{err:?}"
         );

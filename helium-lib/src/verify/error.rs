@@ -16,7 +16,8 @@ pub enum VerifyError {
     /// The transaction does not have the shape the caller will authorize.
     #[error(transparent)]
     Envelope(#[from] EnvelopeError),
-    /// The transaction invokes something the caller did not allow.
+    /// The transaction invokes something the caller did not allow, or names a
+    /// program or account it does not list.
     #[error(transparent)]
     Invocation(#[from] InvocationError),
     /// Something a check needs could not be read, so the check was not made.

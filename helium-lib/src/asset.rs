@@ -712,8 +712,7 @@ pub mod serde_hash {
 /// `recipient`.
 ///
 /// Instruction-level so a caller can bundle the transfer with other
-/// instructions in one transaction, sharing a single merkle proof. Requires the
-/// `txn` feature.
+/// instructions in one transaction, sharing a single merkle proof.
 pub fn transfer_instruction(
     recipient: &Pubkey,
     asset: &Asset,

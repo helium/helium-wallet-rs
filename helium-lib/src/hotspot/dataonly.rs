@@ -1,8 +1,8 @@
 //! Data-only hotspot issue and onboard.
 //!
-//! The add-gateway token helpers are protobuf and base64 only, so they are
-//! available without the `txn` feature; a consumer that mints tokens but takes
-//! its transactions from the blockchain-api needs them and nothing else here.
+//! The add-gateway token helpers are protobuf and base64 only; a consumer that
+//! mints tokens but takes its transactions from the blockchain-api needs them
+//! and nothing else here.
 
 use crate::{
     b64,

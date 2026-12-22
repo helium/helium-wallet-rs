@@ -640,7 +640,7 @@ impl From<helium_entity_manager::types::RadioInfoV0> for CbrsRadioInfo {
     }
 }
 
-// ---- Local transaction construction (`txn` feature) ----
+// ---- Local transaction construction ----
 //
 // Instruction-level builders are public so a caller can bundle several
 // actions into one atomic transaction sharing a single merkle proof, which

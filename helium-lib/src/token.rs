@@ -887,7 +887,7 @@ impl Token {
     }
 }
 
-// ---- Local transaction construction (`txn` feature) ----
+// ---- Local transaction construction ----
 
 use crate::{
     message,

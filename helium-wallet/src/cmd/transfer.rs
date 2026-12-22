@@ -364,16 +364,18 @@ fn assert_sol_transfers(
             // system-program Transfer: 4-byte little-endian instruction index 2,
             // then the u64 lamports; accounts are [from, to]. Reject any other
             // system instruction (create-account, assign, ...).
-            if ix.data.len() < 12 || u32::from_le_bytes(ix.data[0..4].try_into().unwrap()) != 2 {
+            let lamports = match ix.data.split_first_chunk() {
+                Some(([2, 0, 0, 0], rest)) => rest.first_chunk(),
+                _ => None,
+            };
+            let Some(lamports) = lamports.copied().map(u64::from_le_bytes) else {
                 bail!("SOL transfer contains an unexpected system-program instruction");
-            }
+            };
             let from = verify::instruction_account(tx, ix, 0)?;
             let to = verify::instruction_account(tx, ix, 1)?;
             if from != *wallet {
                 bail!("SOL transfer moves funds from {from}, not this wallet");
             }
-            let lamports =
-                u64::from_le_bytes(ix.data[4..12].try_into().expect("slice of length 8"));
             *got.entry(to).or_default() += lamports;
         }
     }
@@ -782,6 +784,33 @@ mod tests {
             }]
         )
         .is_err());
+    }
+
+    #[test]
+    fn sol_transfer_assert_rejects_another_or_cut_short_system_instruction() {
+        let wallet = Pubkey::new_unique();
+        let recipient = Pubkey::new_unique();
+        let expected = [ExpectedTransfer {
+            recipient,
+            amount: 500,
+        }];
+        let transfer = sol_tx(wallet, recipient, 500);
+        let data = &transfer.message.instructions()[0].data;
+        // Tag 3 is CreateAccountWithSeed.
+        let other = [&[3], &data[1..]].concat();
+        let cut_short = data[..data.len() - 1].to_vec();
+        for data in [other, cut_short] {
+            let mut tx = transfer.clone();
+            if let VersionedMessage::Legacy(message) = &mut tx.message {
+                message.instructions[0].data = data;
+            }
+            let err = assert_transfers(&[tx], &wallet, Token::Sol, &expected)
+                .expect_err("not a system transfer");
+            assert!(
+                err.to_string().contains("unexpected system-program"),
+                "{err}"
+            );
+        }
     }
 
     #[test]

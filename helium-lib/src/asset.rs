@@ -1,6 +1,6 @@
 use crate::{
     bs58, bubblegum,
-    client::{DasClient, DasSearchAssetsParams, SolanaRpcClient},
+    client::{DasClient, DasSearchAssetsParams, SolanaRpcClient, MAX_ACCOUNTS_PER_REQUEST},
     dao::Dao,
     entity_key::{self, AsEntityKey},
     error::{DecodeError, Error},
@@ -286,7 +286,7 @@ pub mod canopy {
 
         let rpc_client: &SolanaRpcClient = client.as_ref();
         let fetched_heights = stream::iter(missing_trees)
-            .chunks(100)
+            .chunks(MAX_ACCOUNTS_PER_REQUEST)
             .map(|tree_chunk| async move {
                 let accounts = rpc_client.get_multiple_accounts(&tree_chunk).await?;
                 tree_chunk

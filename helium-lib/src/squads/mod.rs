@@ -20,7 +20,10 @@ pub use self::error::{
 };
 
 use crate::{
-    client::SolanaRpcClient, error::DecodeError, error::Error, keypair::Pubkey,
+    client::{SolanaRpcClient, MAX_ACCOUNTS_PER_REQUEST},
+    error::DecodeError,
+    error::Error,
+    keypair::Pubkey,
     programs::KnownProgram,
 };
 
@@ -700,11 +703,6 @@ pub async fn resolve<C: AsRef<SolanaRpcClient>>(
 /// but this cap keeps the resolution bounded.
 const VAULT_RESOLUTION_SCAN_LIMIT: usize = 200;
 
-/// Per-call upper bound for `getMultipleAccounts`. Most public Solana RPC
-/// providers reject requests with more than 100 keys; we chunk every batch
-/// fetch in the squads module by this constant.
-pub(crate) const MAX_GET_ACCOUNTS: usize = 100;
-
 /// Concurrency for transaction fetches during vault resolution. RPC providers
 /// vary in throughput; 20 is a balance between throughput and rate-limiting.
 const VAULT_RESOLUTION_FETCH_CONCURRENCY: usize = 20;
@@ -772,7 +770,7 @@ async fn resolve_vault_to_multisig<C: AsRef<SolanaRpcClient>>(
         // RPC providers enforce. A LUT-heavy transaction can plausibly
         // produce >100 candidates after the filter; a single-shot call
         // would be rejected mid-resolution.
-        for chunk in candidates.chunks(MAX_GET_ACCOUNTS) {
+        for chunk in candidates.chunks(MAX_ACCOUNTS_PER_REQUEST) {
             let accounts = raw_get_multiple_accounts(&rpc.url(), chunk).await?;
             for (candidate, account) in chunk.iter().zip(accounts) {
                 let Some(account) = account else { continue };

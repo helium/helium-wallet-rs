@@ -1,7 +1,7 @@
 use crate::{
     anchor_lang::AccountDeserialize,
     anchor_spl, circuit_breaker,
-    client::SolanaRpcClient,
+    client::{SolanaRpcClient, MAX_ACCOUNTS_PER_REQUEST},
     error::{DecodeError, Error},
     keypair::{serde_pubkey, Pubkey},
     solana_sdk::account::Account,
@@ -64,7 +64,7 @@ pub async fn balance_for_addresses<C: AsRef<SolanaRpcClient>>(
     pubkeys: &[Pubkey],
 ) -> Result<Vec<Option<TokenBalance>>, Error> {
     let maybe_accounts = stream::iter(pubkeys.to_owned())
-        .chunks(100)
+        .chunks(MAX_ACCOUNTS_PER_REQUEST)
         .map(|key_chunk| async move {
             client
                 .as_ref()

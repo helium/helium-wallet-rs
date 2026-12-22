@@ -1270,7 +1270,9 @@ mod tests {
         assert!(
             matches!(
                 err.downcast_ref::<verify::VerifyError>(),
-                Some(verify::VerifyError::PriorityFee { .. })
+                Some(verify::VerifyError::Envelope(
+                    verify::EnvelopeError::PriorityFee { .. }
+                ))
             ),
             "{err:?}"
         );

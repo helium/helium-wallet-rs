@@ -10,13 +10,16 @@
 //! address cannot be used again, so an entry read at finalized commitment is
 //! the one the transaction loads if it lands.
 
-use super::{instruction_program, VerifyError};
+use super::{instruction_program, LookupTableError, ReadError, VerifyError};
 use crate::{
     client::{SolanaRpcClient, MAX_ACCOUNTS_PER_REQUEST},
     keypair::Pubkey,
     solana_sdk::{
         account::Account,
-        message::{v0::LoadedAddresses, VersionedMessage},
+        message::{
+            v0::{LoadedAddresses, MessageAddressTableLookup},
+            VersionedMessage,
+        },
         transaction::VersionedTransaction,
     },
     Error,
@@ -85,7 +88,7 @@ pub(super) fn load_accounts(
         &tx.message,
         lookups.iter().map(|lookup| tables.get(&lookup.account_key)),
     )
-    .map_err(|table| VerifyError::LookupTableUnresolved { table })?;
+    .map_err(|(table, source)| ReadError::LookupTable { table, source })?;
 
     let mut message = tx.message.clone();
     if let VersionedMessage::V0(v0) = &mut message {
@@ -103,39 +106,53 @@ pub(super) fn load_accounts(
 /// its lookups in lookup order. Instructions index the writable ones, then the
 /// readonly ones, after the static keys.
 ///
-/// Fails with the address of a table that is missing, not owned by the lookup
-/// table program, undecodable, or too short for an index: a guess would
-/// misalign every index after it.
+/// Fails with the address of a table that does not give every account the
+/// message loads from it, and why: a guess would misalign every index after
+/// it.
 pub(super) fn loaded_addresses<'a>(
     message: &VersionedMessage,
     tables: impl IntoIterator<Item = Option<&'a Account>>,
-) -> Result<LoadedAddresses, Pubkey> {
+) -> Result<LoadedAddresses, (Pubkey, LookupTableError)> {
     let mut tables = tables.into_iter();
     message
         .address_table_lookups()
         .unwrap_or_default()
         .iter()
         .map(|lookup| {
-            let unresolved = || lookup.account_key;
-            let account = tables
-                .next()
-                .flatten()
-                .filter(|account| account.owner == address_lookup_table::ID)
-                .ok_or_else(unresolved)?;
-            let table = AddressLookupTable::deserialize(&account.data).map_err(|_| unresolved())?;
-            let entries = |positions: &[u8]| {
-                positions
-                    .iter()
-                    .map(|position| table.addresses.get(usize::from(*position)).copied())
-                    .collect::<Option<Vec<_>>>()
-                    .ok_or_else(unresolved)
-            };
-            Ok(LoadedAddresses {
-                writable: entries(&lookup.writable_indexes)?,
-                readonly: entries(&lookup.readonly_indexes)?,
-            })
+            loaded_from(lookup, tables.next().flatten()).map_err(|err| (lookup.account_key, err))
         })
         .collect()
+}
+
+/// The accounts `lookup` loads from `account`, the one at its table's address.
+fn loaded_from(
+    lookup: &MessageAddressTableLookup,
+    account: Option<&Account>,
+) -> Result<LoadedAddresses, LookupTableError> {
+    let account = account.ok_or(LookupTableError::Missing)?;
+    if account.owner != address_lookup_table::ID {
+        return Err(LookupTableError::WrongOwner {
+            owner: account.owner,
+        });
+    }
+    let table =
+        AddressLookupTable::deserialize(&account.data).map_err(LookupTableError::Undecodable)?;
+    let entries = |positions: &[u8]| {
+        positions
+            .iter()
+            .map(|&position| {
+                table
+                    .addresses
+                    .get(usize::from(position))
+                    .copied()
+                    .ok_or(LookupTableError::NoEntry { position })
+            })
+            .collect::<Result<Vec<_>, _>>()
+    };
+    Ok(LoadedAddresses {
+        writable: entries(&lookup.writable_indexes)?,
+        readonly: entries(&lookup.readonly_indexes)?,
+    })
 }
 
 #[cfg(test)]
@@ -143,10 +160,7 @@ pub(super) mod tests {
     use super::*;
     use crate::solana_sdk::{
         instruction::{AccountMeta, CompiledInstruction, Instruction},
-        message::{
-            v0::{self, MessageAddressTableLookup},
-            AddressLookupTableAccount,
-        },
+        message::{v0, AddressLookupTableAccount},
     };
     use crate::{
         b64,
@@ -156,7 +170,7 @@ pub(super) mod tests {
             rpc_request::{RpcError, RpcRequest},
             rpc_sender::{RpcSender, RpcTransportStats},
         },
-        verify::instruction_account,
+        verify::{instruction_account, InvocationError},
     };
     use serde_json::{json, Value};
     use solana_address_lookup_table_interface::state::LookupTableMeta;
@@ -226,9 +240,13 @@ pub(super) mod tests {
         (keys, tx, tables)
     }
 
-    fn unresolved(tx: &VersionedTransaction, tables: &HashMap<Pubkey, Account>) -> Pubkey {
+    /// The table `tx` is refused for, and why.
+    fn unresolved(
+        tx: &VersionedTransaction,
+        tables: &HashMap<Pubkey, Account>,
+    ) -> (Pubkey, LookupTableError) {
         match load_accounts(tx, tables).expect_err("the table must be refused") {
-            VerifyError::LookupTableUnresolved { table } => table,
+            VerifyError::Read(ReadError::LookupTable { table, source }) => (table, source),
             other => panic!("refused for another reason: {other}"),
         }
     }
@@ -273,7 +291,9 @@ pub(super) mod tests {
     fn a_missing_table_is_refused() {
         let (_, tx, tables) = mixed();
         let named = *tables.keys().next().expect("one table");
-        assert_eq!(unresolved(&tx, &HashMap::new()), named);
+        let (table, why) = unresolved(&tx, &HashMap::new());
+        assert_eq!(table, named);
+        assert!(matches!(why, LookupTableError::Missing), "{why}");
     }
 
     #[test]
@@ -281,8 +301,25 @@ pub(super) mod tests {
         let (_, tx, mut tables) = mixed();
         let (named, account) = tables.iter_mut().next().expect("one table");
         let named = *named;
-        account.owner = Pubkey::new_unique();
-        assert_eq!(unresolved(&tx, &tables), named);
+        let other = Pubkey::new_unique();
+        account.owner = other;
+        let (table, why) = unresolved(&tx, &tables);
+        assert_eq!(table, named);
+        assert!(
+            matches!(why, LookupTableError::WrongOwner { owner } if owner == other),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn a_table_that_does_not_decode_is_refused() {
+        let (_, tx, mut tables) = mixed();
+        let (named, account) = tables.iter_mut().next().expect("one table");
+        let named = *named;
+        account.data.clear();
+        let (table, why) = unresolved(&tx, &tables);
+        assert_eq!(table, named);
+        assert!(matches!(why, LookupTableError::Undecodable(_)), "{why}");
     }
 
     #[test]
@@ -292,7 +329,12 @@ pub(super) mod tests {
         let named = *named;
         // Holds the readonly entry at 1 but not the writable one at 2.
         *account = table_account(vec![Pubkey::new_unique(), keys[1]]);
-        assert_eq!(unresolved(&tx, &tables), named);
+        let (table, why) = unresolved(&tx, &tables);
+        assert_eq!(table, named);
+        assert!(
+            matches!(why, LookupTableError::NoEntry { position: 2 }),
+            "{why}"
+        );
     }
 
     #[test]
@@ -309,7 +351,10 @@ pub(super) mod tests {
         }
         let err = load_accounts(&tx, &tables).expect_err("a loaded program must be refused");
         assert!(
-            matches!(err, VerifyError::LookupTable { what: "a program" }),
+            matches!(
+                err,
+                VerifyError::Invocation(InvocationError::NotListed { what: "a program" })
+            ),
             "{err}"
         );
     }
@@ -366,7 +411,7 @@ pub(super) mod tests {
         assert!(
             matches!(
                 err,
-                Error::Verify(VerifyError::LookupTableUnresolved { table }) if table == absent
+                Error::Verify(VerifyError::Read(ReadError::LookupTable { table, source: LookupTableError::Missing })) if table == absent
             ),
             "{err}"
         );
@@ -436,7 +481,10 @@ pub(super) mod tests {
         let ix = &read.message.instructions()[0];
         let err = instruction_account(&read, ix, ix.accounts.len())
             .expect_err("a position past the instruction's accounts");
-        assert!(matches!(err, VerifyError::Malformed { .. }), "{err}");
+        assert!(
+            matches!(err, VerifyError::Read(ReadError::Field { .. })),
+            "{err}"
+        );
     }
 
     #[tokio::test]

@@ -70,8 +70,8 @@
 //! never holds a signed copy.
 
 use super::{
-    compute_budget_settings, lookup_table::loaded_addresses, JUPITER_AGGREGATOR_V6,
-    MAX_COMPUTE_UNIT_LIMIT,
+    compute_budget_settings, lookup_table::loaded_addresses, LookupTableError,
+    JUPITER_AGGREGATOR_V6, MAX_COMPUTE_UNIT_LIMIT,
 };
 use crate::{
     blockchain_api::{bounded_text, types::SwapQuote, BlockchainApiError},
@@ -284,7 +284,10 @@ pub enum SwapRefusal {
     #[error("swap refused: the transaction is {size} bytes, over the {limit} byte limit")]
     TransactionTooLarge { size: u64, limit: u64 },
     #[error("swap refused: lookup table {table} could not be resolved")]
-    LookupTableUnresolved { table: Pubkey },
+    LookupTableUnresolved {
+        table: Pubkey,
+        source: LookupTableError,
+    },
     #[error(
         "swap refused: instruction {index} references an account the transaction does not hold"
     )]
@@ -704,7 +707,7 @@ pub(crate) fn resolve_accounts(
         .collect();
 
     let loaded = loaded_addresses(message, tables.iter().map(Option::as_ref))
-        .map_err(|table| SwapRefusal::LookupTableUnresolved { table })?;
+        .map_err(|(table, source)| SwapRefusal::LookupTableUnresolved { table, source })?;
     writable.extend_from_slice(&loaded.writable);
     let keys = static_keys
         .iter()
@@ -1679,7 +1682,7 @@ pub(crate) mod tests {
         case.chain.pre.remove(&table);
         assert!(matches!(
             case.refusal().await,
-            SwapRefusal::LookupTableUnresolved { table: refused } if refused == table
+            SwapRefusal::LookupTableUnresolved { table: refused, .. } if refused == table
         ));
     }
 

@@ -10,124 +10,31 @@
 //! the transaction names only by position. Pass a builder's transactions
 //! through [`verify::with_loaded_accounts`](crate::verify::with_loaded_accounts)
 //! first for those accounts to be checked like any other.
-//!
-//! Available without the `txn` feature, since a caller that no longer builds
-//! transactions still has to inspect them.
 
 mod action;
+mod error;
 mod lookup_table;
 pub mod swap_route;
 pub use action::*;
+pub use error::{
+    ActionError, EnvelopeError, InvocationError, LookupTableError, ReadError, RequestError,
+    TokenError, VerifyError,
+};
 pub use lookup_table::with_loaded_accounts;
 
 use std::collections::HashMap;
 
 use crate::{
     keypair::Pubkey, programs::KnownProgram, solana_sdk::instruction::CompiledInstruction,
-    transaction::VersionedTransaction,
+    token::Token, transaction::VersionedTransaction,
 };
+use itertools::Itertools;
 
 /// Compute-unit limit a transaction cannot exceed, set by the runtime.
 pub const MAX_COMPUTE_UNIT_LIMIT: u32 = 1_400_000;
 
 /// Compute units the runtime assumes per instruction when no limit is set.
 const DEFAULT_COMPUTE_UNITS_PER_IX: u64 = 200_000;
-
-/// A transaction that fails a check.
-#[derive(Debug, thiserror::Error)]
-pub enum VerifyError {
-    /// A program or account index points past the static keys: it is loaded from
-    /// a lookup table that was not read, or names no account at all.
-    #[error("{what} is not listed in the transaction and cannot be verified")]
-    LookupTable { what: &'static str },
-    /// A lookup table the transaction names is missing, is not a lookup table,
-    /// or is too short for a position the transaction loads from it.
-    #[error("lookup table {table} could not be read")]
-    LookupTableUnresolved { table: Pubkey },
-    /// A program outside the allowed set is invoked.
-    #[error("transaction invokes {program}, which is not expected here")]
-    UnexpectedProgram { program: Pubkey },
-    /// More than one signature is required, or none.
-    #[error("transaction requires {required} signatures, expected exactly one")]
-    SignerCount { required: u8 },
-    /// The sole required signer is not the expected wallet.
-    #[error("transaction must be signed by {expected}, not {actual:?}")]
-    WrongSigner {
-        expected: Pubkey,
-        actual: Option<Pubkey>,
-    },
-    /// The prioritization fee exceeds what the caller allows.
-    #[error("transaction prices compute at up to {lamports} lamports, above the {cap} allowed")]
-    PriorityFee { lamports: u64, cap: u64 },
-    /// The transaction is anchored to a durable nonce, so it never expires.
-    #[error("transaction is anchored to a durable nonce and would never expire")]
-    NonceAnchored,
-    /// An allowed program is invoked with an instruction that is not. `tag` is
-    /// the instruction's leading byte (an Anchor program's first discriminator
-    /// byte), absent when it carries no data, and is what names the offending
-    /// call in a refusal an operator reads without the transaction in front of
-    /// them.
-    #[error("{program} is invoked with instruction {tag:?}, which is not expected here")]
-    UnexpectedInstruction { program: Pubkey, tag: Option<u8> },
-    /// The transaction carries a different number of the requested action than
-    /// the one it was asked for. Zero is the important case: an action that was
-    /// never built otherwise reads the same as one built correctly.
-    #[error("expected exactly one {action}, found {found}")]
-    ActionCount { action: &'static str, found: usize },
-    /// An account the action names is not the one that was requested.
-    #[error("{action} names {actual} as its {role}, not the requested {expected}")]
-    ActionAccount {
-        action: &'static str,
-        role: &'static str,
-        expected: Pubkey,
-        actual: Pubkey,
-    },
-    /// A value in the action's arguments is not the one that was requested.
-    #[error("{action} carries {actual} as its {field}, not the requested {expected}")]
-    ActionValue {
-        action: &'static str,
-        field: &'static str,
-        expected: String,
-        actual: String,
-    },
-    /// The action sets a field the caller did not ask it to.
-    #[error("{action} sets {field}, which was not requested")]
-    ActionUnrequested {
-        action: &'static str,
-        field: &'static str,
-    },
-    /// The action's arguments do not decode against the program's IDL, so a
-    /// check against them cannot be made. Unreadable is not absent.
-    #[error("{action} arguments could not be read")]
-    ActionUnreadable { action: &'static str },
-    /// A field of the request the transaction is held to does not parse, so
-    /// the action cannot be compared with it.
-    #[error("the request's {field} could not be read")]
-    RequestUnreadable { field: &'static str },
-    /// A proposal carries an action at the top level that it should only wrap.
-    #[error("a proposal carries a top-level {action} instead of wrapping it")]
-    ActionNotWrapped { action: &'static str },
-    /// A builder returned a different number of transactions than the single
-    /// one the action was expected to need.
-    #[error("expected one transaction, got {found}")]
-    TransactionCount { found: usize },
-    /// A transfer is authorized by a wallet other than the expected one.
-    #[error("transfer is authorized by {actual}, not {expected}")]
-    WrongAuthority { expected: Pubkey, actual: Pubkey },
-    /// A transfer moves funds out of an account other than the expected one.
-    #[error("transfer moves funds from {actual}, not {expected}")]
-    WrongSource { expected: Pubkey, actual: Pubkey },
-    /// The amounts or recipients do not match what was asked for.
-    #[error("the transfers do not match what was requested")]
-    TransfersDiffer,
-    /// The transaction destroys a different amount than was asked for.
-    #[error("the transaction burns {actual}, not the requested {expected}")]
-    BurnDiffers { expected: u64, actual: u64 },
-    /// An instruction's data or account list is too short to read a field the
-    /// check needs.
-    #[error("{what} could not be read")]
-    Malformed { what: &'static str },
-}
 
 /// The program a compiled instruction invokes.
 ///
@@ -142,7 +49,7 @@ pub fn instruction_program(
         .static_account_keys()
         .get(ix.program_id_index as usize)
         .copied()
-        .ok_or(VerifyError::LookupTable { what: "a program" })
+        .ok_or(InvocationError::NotListed { what: "a program" }.into())
 }
 
 /// An account an instruction names, by its position in that instruction.
@@ -150,20 +57,20 @@ pub fn instruction_program(
 /// Fails when the account resolves through a lookup table, for the same reason
 /// as [`instruction_program`]: an unread account is not a checked one.
 /// [`with_loaded_accounts`] reads such accounts. Fails as
-/// [`VerifyError::Malformed`] when the instruction names no account at `slot`.
+/// [`ReadError::Field`] when the instruction names no account at `slot`.
 pub fn instruction_account(
     tx: &VersionedTransaction,
     ix: &CompiledInstruction,
     slot: usize,
 ) -> Result<Pubkey, VerifyError> {
-    let index = *ix.accounts.get(slot).ok_or(VerifyError::Malformed {
+    let index = *ix.accounts.get(slot).ok_or(ReadError::Field {
         what: "an instruction's account",
     })? as usize;
     tx.message
         .static_account_keys()
         .get(index)
         .copied()
-        .ok_or(VerifyError::LookupTable { what: "an account" })
+        .ok_or(InvocationError::NotListed { what: "an account" }.into())
 }
 
 /// Compute Budget `SetComputeUnitLimit` and `SetComputeUnitPrice` tags.
@@ -252,13 +159,9 @@ pub fn sole_signable(
     sole_signer: Option<&Pubkey>,
     max_micro_lamports: u64,
 ) -> Result<VersionedTransaction, VerifyError> {
-    let mut txns = data
-        .decode_transactions()
-        .map_err(|_| VerifyError::Malformed {
-            what: "a returned transaction",
-        })?;
+    let mut txns = data.decode_transactions().map_err(ReadError::Transaction)?;
     if txns.len() != 1 {
-        return Err(VerifyError::TransactionCount { found: txns.len() });
+        return Err(EnvelopeError::TransactionCount { found: txns.len() }.into());
     }
     let txn = txns.remove(0);
     assert_priority_fee_within(&txn, max_micro_lamports)?;
@@ -281,7 +184,7 @@ pub fn assert_priority_fee_within(
         .saturating_mul(u64::from(MAX_COMPUTE_UNIT_LIMIT))
         .div_ceil(1_000_000);
     if lamports > cap {
-        return Err(VerifyError::PriorityFee { lamports, cap });
+        return Err(EnvelopeError::PriorityFee { lamports, cap }.into());
     }
     Ok(lamports)
 }
@@ -293,14 +196,15 @@ pub fn assert_priority_fee_within(
 pub fn assert_sole_signer(tx: &VersionedTransaction, wallet: &Pubkey) -> Result<(), VerifyError> {
     let required = tx.message.header().num_required_signatures;
     if required != 1 {
-        return Err(VerifyError::SignerCount { required });
+        return Err(EnvelopeError::SignerCount { required }.into());
     }
     match tx.message.static_account_keys().first() {
         Some(signer) if signer == wallet => Ok(()),
-        actual => Err(VerifyError::WrongSigner {
+        actual => Err(EnvelopeError::WrongSigner {
             expected: *wallet,
             actual: actual.copied(),
-        }),
+        }
+        .into()),
     }
 }
 
@@ -346,30 +250,20 @@ pub fn find_methods<'a>(
     methods: &[&str],
 ) -> Result<Vec<NamedInstruction<'a>>, VerifyError> {
     let id = program.id();
-    let mut found = Vec::new();
-    for tx in txs {
-        for instruction in tx.message.instructions() {
-            if instruction_program(tx, instruction)? != id {
-                continue;
-            }
-            let Some(bytes) = instruction.data.get(..8) else {
-                continue;
-            };
-            let discriminator: [u8; 8] = bytes.try_into().expect("8 bytes");
-            let Some(method) = program.method_name(&discriminator) else {
-                continue;
-            };
-            if methods.contains(&method) {
-                found.push(NamedInstruction {
-                    tx,
-                    instruction,
-                    program,
-                    method,
-                });
-            }
-        }
-    }
-    Ok(found)
+    txs.iter()
+        .flat_map(|tx| tx.message.instructions().iter().map(move |ix| (tx, ix)))
+        .map(|(tx, ix)| instruction_program(tx, ix).map(|invoked| (invoked, tx, ix)))
+        .filter_ok(|(invoked, ..)| *invoked == id)
+        .filter_map_ok(|(_, tx, instruction)| {
+            let method = program.method_name(instruction.data.first_chunk()?)?;
+            methods.contains(&method).then_some(NamedInstruction {
+                tx,
+                instruction,
+                program,
+                method,
+            })
+        })
+        .collect()
 }
 
 /// Jupiter aggregator v6, the program that executes a swap route.
@@ -388,7 +282,7 @@ const SPL_BURN_TAGS: [u8; 2] = [8, 15];
 pub fn assert_spl_burn(
     unsigned: &[VersionedTransaction],
     wallet: &Pubkey,
-    token: crate::token::Token,
+    token: Token,
     amount: u64,
 ) -> Result<(), VerifyError> {
     let spl_token = KnownProgram::SplToken.id();
@@ -404,28 +298,31 @@ pub fn assert_spl_burn(
                 continue;
             }
             if program != spl_token {
-                return Err(VerifyError::UnexpectedProgram { program });
+                return Err(InvocationError::UnexpectedProgram { program }.into());
             }
             let tag = ix.data.first().copied().unwrap_or(u8::MAX);
             if !SPL_BURN_TAGS.contains(&tag) {
-                return Err(VerifyError::UnexpectedInstruction {
+                return Err(InvocationError::UnexpectedInstruction {
                     program,
                     tag: ix.data.first().copied(),
-                });
+                }
+                .into());
             }
             let from = instruction_account(tx, ix, 0)?;
             if from != source {
-                return Err(VerifyError::WrongSource {
+                return Err(TokenError::WrongSource {
                     expected: source,
                     actual: from,
-                });
+                }
+                .into());
             }
             let authority = instruction_account(tx, ix, 2)?;
             if authority != *wallet {
-                return Err(VerifyError::WrongAuthority {
+                return Err(TokenError::WrongAuthority {
                     expected: *wallet,
                     actual: authority,
-                });
+                }
+                .into());
             }
             burned = burned.saturating_add(spl_transfer_amount(&ix.data)?);
             seen += 1;
@@ -435,10 +332,11 @@ pub fn assert_spl_burn(
     // `seen == 0` is its own case: a response carrying no burn at all would
     // otherwise pass whenever the requested amount happened to be zero.
     if seen == 0 || burned != amount {
-        return Err(VerifyError::BurnDiffers {
+        return Err(TokenError::BurnDiffers {
             expected: amount,
             actual: burned,
-        });
+        }
+        .into());
     }
     Ok(())
 }
@@ -450,12 +348,13 @@ const SPL_TRANSFER_TAGS: [u8; 2] = [3, 12];
 
 /// The raw amount an SPL transfer moves, from its instruction data.
 fn spl_transfer_amount(data: &[u8]) -> Result<u64, VerifyError> {
-    data.get(1..9)
-        .and_then(|bytes| bytes.try_into().ok())
-        .map(u64::from_le_bytes)
-        .ok_or(VerifyError::Malformed {
+    let amount = data
+        .get(1..)
+        .and_then(|rest| rest.first_chunk())
+        .ok_or(ReadError::Field {
             what: "an SPL-token transfer amount",
-        })
+        })?;
+    Ok(u64::from_le_bytes(*amount))
 }
 
 /// Refuse a transaction unless it moves exactly `expected` of `token` out of
@@ -471,7 +370,7 @@ fn spl_transfer_amount(data: &[u8]) -> Result<u64, VerifyError> {
 pub fn assert_spl_transfers(
     unsigned: &[VersionedTransaction],
     wallet: &Pubkey,
-    token: crate::token::Token,
+    token: Token,
     expected: &[(Pubkey, u64)],
 ) -> Result<(), VerifyError> {
     let spl_token = KnownProgram::SplToken.id();
@@ -500,22 +399,24 @@ pub fn assert_spl_transfers(
                 match ix.data.first() {
                     Some(1) => continue,
                     tag => {
-                        return Err(VerifyError::UnexpectedInstruction {
+                        return Err(InvocationError::UnexpectedInstruction {
                             program,
                             tag: tag.copied(),
-                        })
+                        }
+                        .into())
                     }
                 }
             }
             if program != spl_token {
-                return Err(VerifyError::UnexpectedProgram { program });
+                return Err(InvocationError::UnexpectedProgram { program }.into());
             }
             let tag = ix.data.first().copied().unwrap_or(u8::MAX);
             if !SPL_TRANSFER_TAGS.contains(&tag) {
-                return Err(VerifyError::UnexpectedInstruction {
+                return Err(InvocationError::UnexpectedInstruction {
                     program,
                     tag: ix.data.first().copied(),
-                });
+                }
+                .into());
             }
             // Transfer is [source, dest, authority]; TransferChecked inserts the
             // mint, giving [source, mint, dest, authority].
@@ -533,23 +434,25 @@ pub fn assert_spl_transfers(
                 )
             };
             if authority != *wallet {
-                return Err(VerifyError::WrongAuthority {
+                return Err(TokenError::WrongAuthority {
                     expected: *wallet,
                     actual: authority,
-                });
+                }
+                .into());
             }
             if source != source_account {
-                return Err(VerifyError::WrongSource {
+                return Err(TokenError::WrongSource {
                     expected: source_account,
                     actual: source,
-                });
+                }
+                .into());
             }
             *got.entry(dest).or_default() += spl_transfer_amount(&ix.data)?;
         }
     }
 
     if got != want {
-        return Err(VerifyError::TransfersDiffer);
+        return Err(TokenError::TransfersDiffer.into());
     }
     Ok(())
 }
@@ -566,7 +469,7 @@ pub fn assert_not_nonce_anchored(tx: &VersionedTransaction) -> Result<(), Verify
     let program = instruction_program(tx, ix)?;
     // System-program tags are little-endian u32; 4 is AdvanceNonceAccount.
     if program == KnownProgram::SystemProgram.id() && ix.data.starts_with(&[4, 0, 0, 0]) {
-        return Err(VerifyError::NonceAnchored);
+        return Err(EnvelopeError::NonceAnchored.into());
     }
     Ok(())
 }
@@ -574,7 +477,11 @@ pub fn assert_not_nonce_anchored(tx: &VersionedTransaction) -> Result<(), Verify
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::solana_sdk::message::{Message, MessageHeader, VersionedMessage};
+    use crate::{
+        blockchain_api::types::{TransactionData, TransactionItem},
+        error::DecodeError,
+        solana_sdk::message::{Message, MessageHeader, VersionedMessage},
+    };
 
     /// A transaction whose first account is `signer`, carrying `(program, data)`
     /// pairs as instructions.
@@ -733,11 +640,38 @@ mod tests {
     }
 
     #[test]
+    fn a_returned_transaction_that_does_not_decode_is_refused_with_its_cause() {
+        let data = TransactionData {
+            transactions: vec![TransactionItem {
+                serialized_transaction: "not base64!".to_string(),
+                metadata: None,
+            }],
+            parallel: false,
+            tag: None,
+            action_metadata: None,
+        };
+        let err = sole_signable(&data, None, 0).expect_err("must refuse");
+        assert!(
+            matches!(
+                err,
+                VerifyError::Read(ReadError::Transaction(DecodeError::Base64(_)))
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
     fn a_price_above_the_cap_is_refused() {
         // Sized to take roughly a whole SOL in priority fee.
         let t = tx(Pubkey::new_unique(), 1, &budget(1_400_000, 714_285_714));
         let err = assert_priority_fee_within(&t, 2_500_000).expect_err("must refuse");
-        assert!(matches!(err, VerifyError::PriorityFee { .. }), "{err}");
+        assert!(
+            matches!(
+                err,
+                VerifyError::Envelope(EnvelopeError::PriorityFee { .. })
+            ),
+            "{err}"
+        );
     }
 
     #[test]
@@ -757,7 +691,13 @@ mod tests {
         assert_sole_signer(&tx(wallet, 1, &[]), &wallet).expect("the wallet signs");
         let err = assert_sole_signer(&tx(wallet, 1, &[]), &Pubkey::new_unique())
             .expect_err("another wallet must be refused");
-        assert!(matches!(err, VerifyError::WrongSigner { .. }), "{err}");
+        assert!(
+            matches!(
+                err,
+                VerifyError::Envelope(EnvelopeError::WrongSigner { .. })
+            ),
+            "{err}"
+        );
     }
 
     #[test]
@@ -766,7 +706,10 @@ mod tests {
         let err = assert_sole_signer(&tx(wallet, 2, &[]), &wallet)
             .expect_err("two required signers must be refused");
         assert!(
-            matches!(err, VerifyError::SignerCount { required: 2 }),
+            matches!(
+                err,
+                VerifyError::Envelope(EnvelopeError::SignerCount { required: 2 })
+            ),
             "{err}"
         );
     }
@@ -849,7 +792,13 @@ mod tests {
             &["mint_data_credits_v0"],
         )
         .expect_err("an unreadable program must be refused");
-        assert!(matches!(err, VerifyError::LookupTable { .. }), "{err}");
+        assert!(
+            matches!(
+                err,
+                VerifyError::Invocation(InvocationError::NotListed { .. })
+            ),
+            "{err}"
+        );
     }
 
     /// An SPL `Burn` (tag 8) laid out `[account, mint, authority]`.
@@ -885,11 +834,11 @@ mod tests {
     #[test]
     fn a_burn_of_the_requested_amount_is_accepted() {
         let wallet = Pubkey::new_unique();
-        let source = crate::token::Token::Hnt.associated_token_address(&wallet);
+        let source = Token::Hnt.associated_token_address(&wallet);
         assert_spl_burn(
             std::slice::from_ref(&burn_ix(source, wallet, 500)),
             &wallet,
-            crate::token::Token::Hnt,
+            Token::Hnt,
             500,
         )
         .expect("the requested burn");
@@ -898,21 +847,21 @@ mod tests {
     #[test]
     fn a_burn_of_a_different_amount_is_refused() {
         let wallet = Pubkey::new_unique();
-        let source = crate::token::Token::Hnt.associated_token_address(&wallet);
+        let source = Token::Hnt.associated_token_address(&wallet);
         let err = assert_spl_burn(
             std::slice::from_ref(&burn_ix(source, wallet, 501)),
             &wallet,
-            crate::token::Token::Hnt,
+            Token::Hnt,
             500,
         )
         .expect_err("a substituted amount must be refused");
         assert!(
             matches!(
                 err,
-                VerifyError::BurnDiffers {
+                VerifyError::Token(TokenError::BurnDiffers {
                     expected: 500,
                     actual: 501
-                }
+                })
             ),
             "{err}"
         );
@@ -924,11 +873,14 @@ mod tests {
         let err = assert_spl_burn(
             std::slice::from_ref(&burn_ix(Pubkey::new_unique(), wallet, 500)),
             &wallet,
-            crate::token::Token::Hnt,
+            Token::Hnt,
             500,
         )
         .expect_err("a burn from another account must be refused");
-        assert!(matches!(err, VerifyError::WrongSource { .. }), "{err}");
+        assert!(
+            matches!(err, VerifyError::Token(TokenError::WrongSource { .. })),
+            "{err}"
+        );
     }
 
     #[test]
@@ -936,28 +888,32 @@ mod tests {
         // Zero is the case an emptiness check has to be separate for: without
         // it, a response carrying nothing would satisfy a burn of nothing.
         let wallet = Pubkey::new_unique();
-        let err = assert_spl_burn(&[], &wallet, crate::token::Token::Hnt, 0)
+        let err = assert_spl_burn(&[], &wallet, Token::Hnt, 0)
             .expect_err("a response with no burn must be refused");
-        assert!(matches!(err, VerifyError::BurnDiffers { .. }), "{err}");
+        assert!(
+            matches!(err, VerifyError::Token(TokenError::BurnDiffers { .. })),
+            "{err}"
+        );
     }
 
     #[test]
     fn a_transfer_bundled_with_a_burn_is_refused() {
         let wallet = Pubkey::new_unique();
-        let source = crate::token::Token::Hnt.associated_token_address(&wallet);
+        let source = Token::Hnt.associated_token_address(&wallet);
         let mut t = burn_ix(source, wallet, 500);
         if let VersionedMessage::Legacy(msg) = &mut t.message {
             msg.instructions[0].data[0] = 3; // Transfer
         }
-        let err = assert_spl_burn(
-            std::slice::from_ref(&t),
-            &wallet,
-            crate::token::Token::Hnt,
-            500,
-        )
-        .expect_err("a transfer must not pass as a burn");
+        let err = assert_spl_burn(std::slice::from_ref(&t), &wallet, Token::Hnt, 500)
+            .expect_err("a transfer must not pass as a burn");
         assert!(
-            matches!(err, VerifyError::UnexpectedInstruction { tag: Some(3), .. }),
+            matches!(
+                err,
+                VerifyError::Invocation(InvocationError::UnexpectedInstruction {
+                    tag: Some(3),
+                    ..
+                })
+            ),
             "{err}"
         );
     }
@@ -970,7 +926,13 @@ mod tests {
         }
         let ix = &t.message.instructions()[0];
         let err = instruction_program(&t, ix).expect_err("an unreadable program is refused");
-        assert!(matches!(err, VerifyError::LookupTable { .. }), "{err}");
+        assert!(
+            matches!(
+                err,
+                VerifyError::Invocation(InvocationError::NotListed { .. })
+            ),
+            "{err}"
+        );
     }
 
     #[test]
@@ -980,7 +942,7 @@ mod tests {
         let anchored = tx(Pubkey::new_unique(), 1, &[(system, vec![4, 0, 0, 0])]);
         assert!(matches!(
             assert_not_nonce_anchored(&anchored).expect_err("must refuse"),
-            VerifyError::NonceAnchored
+            VerifyError::Envelope(EnvelopeError::NonceAnchored)
         ));
         let ordinary = tx(Pubkey::new_unique(), 1, &[(system, vec![2, 0, 0, 0])]);
         assert_not_nonce_anchored(&ordinary).expect("an ordinary transfer is fine");

@@ -1392,7 +1392,7 @@ mod guard_call_sites {
         );
     }
 
-    /// Every source file under `dir`.
+    /// Every Rust source file under `dir`.
     fn sources_under(dir: &Path) -> Vec<PathBuf> {
         fs::read_dir(dir)
             .expect("a source directory")
@@ -1401,6 +1401,7 @@ mod guard_call_sites {
                 true => sources_under(&path),
                 false => vec![path],
             })
+            .filter(|path| path.extension().is_some_and(|extension| extension == "rs"))
             .collect()
     }
 
@@ -1423,7 +1424,7 @@ mod guard_call_sites {
         for (path, code) in verifying {
             let name = path.display();
             assert!(
-                !code.contains(".decode_transactions(") && !code.contains("sole_signable("),
+                !code.contains("decode_transactions") && !code.contains("sole_signable"),
                 "{name} decodes the response itself"
             );
             assert!(

@@ -149,7 +149,8 @@ pub fn instruction_program(
 ///
 /// Fails when the account resolves through a lookup table, for the same reason
 /// as [`instruction_program`]: an unread account is not a checked one.
-/// [`with_loaded_accounts`] reads such accounts.
+/// [`with_loaded_accounts`] reads such accounts. Fails as
+/// [`VerifyError::Malformed`] when the instruction names no account at `slot`.
 pub fn instruction_account(
     tx: &VersionedTransaction,
     ix: &CompiledInstruction,

@@ -35,6 +35,9 @@ use std::collections::HashMap;
 /// headers do not say which loaded accounts are writable. Sign the
 /// transactions they were made from.
 ///
+/// Tables are read at the client's commitment. Use a finalized one: a table
+/// read below it can differ from the one the transaction loads.
+///
 /// Fails when a table cannot be read, or when a transaction invokes a program
 /// loaded from one, which the runtime does not allow. Transactions that name no
 /// table need no request.
@@ -369,22 +372,26 @@ pub(super) mod tests {
         );
     }
 
-    /// An RPC transport that answers every key asked for with the account in
-    /// `account`, and refuses a request for more keys than a node allows.
+    /// An RPC transport that answers each key asked for with its account in
+    /// `accounts`, and refuses a request for more keys than a node allows.
     struct LimitedSender {
-        account: Value,
+        accounts: HashMap<Pubkey, Account>,
     }
 
     #[async_trait::async_trait]
     impl RpcSender for LimitedSender {
         async fn send(&self, _: RpcRequest, params: Value) -> client_error::Result<Value> {
-            match params[0].as_array().map(Vec::len) {
-                Some(keys @ 1..=100) => Ok(json!({
-                    "context": { "slot": 1 },
-                    "value": vec![self.account.clone(); keys],
-                })),
-                _ => Err(RpcError::ForUser("too many inputs".to_string()).into()),
+            let keys: Vec<String> =
+                serde_json::from_value(params[0].clone()).expect("a list of keys");
+            if keys.len() > 100 {
+                return Err(RpcError::ForUser("too many inputs".to_string()).into());
             }
+            let value: Vec<_> = keys
+                .iter()
+                .map(|key| self.accounts.get(&key.parse().expect("a key")))
+                .map(|account| account.map(rpc_account))
+                .collect();
+            Ok(json!({ "context": { "slot": 1 }, "value": value }))
         }
 
         fn get_transport_stats(&self) -> RpcTransportStats {
@@ -397,28 +404,29 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn more_tables_than_one_request_allows_are_all_read() {
-        let (_, tx, tables) = mixed();
-        let txs: Vec<_> = (0..=MAX_ACCOUNTS_PER_REQUEST)
-            .map(|_| {
-                let mut tx = tx.clone();
-                if let VersionedMessage::V0(message) = &mut tx.message {
-                    message.address_table_lookups[0].account_key = Pubkey::new_unique();
-                }
-                tx
-            })
-            .collect();
-        let table = tables.values().next().expect("one table");
+    async fn more_tables_than_one_request_allows_are_each_read_at_their_address() {
+        let (expected, fixtures): (Vec<_>, Vec<_>) = (0..=MAX_ACCOUNTS_PER_REQUEST)
+            .map(|_| mixed())
+            .map(|(keys, tx, tables)| (keys, (tx, tables)))
+            .unzip();
+        let (txs, tables): (Vec<_>, Vec<_>) = fixtures.into_iter().unzip();
         let client = Arc::new(SolanaRpcClient::new_sender(
             LimitedSender {
-                account: rpc_account(table),
+                accounts: tables.into_iter().flatten().collect(),
             },
             RpcClientConfig::default(),
         ));
         let read = with_loaded_accounts(&client, &txs)
             .await
             .expect("every table is read");
-        assert_eq!(read.len(), txs.len());
+        let named: Vec<_> = read
+            .iter()
+            .map(|tx| {
+                let ix = &tx.message.instructions()[0];
+                [0, 1, 2].map(|slot| instruction_account(tx, ix, slot).expect("account"))
+            })
+            .collect();
+        assert_eq!(named, expected);
     }
 
     #[test]

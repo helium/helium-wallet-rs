@@ -728,6 +728,22 @@ fn display_action_for_review(
     }
 }
 
+/// The transactions in `response`, for the [`verify`] checks to read: an
+/// account loaded from a lookup table is read from the wallet's own RPC node
+/// and checked like any other. They are never signed;
+/// [`CommitOpts::commit_via_api`] signs the ones in `response`.
+pub(crate) async fn transactions_to_check<C, R>(
+    rpc: &C,
+    response: &R,
+) -> Result<Vec<VersionedTransaction>>
+where
+    C: AsRef<SolanaRpcClient>,
+    R: ApiTransactions,
+{
+    let unsigned = response.transaction_data().decode_transactions()?;
+    Ok(verify::with_loaded_accounts(rpc, &unsigned).await?)
+}
+
 #[derive(Debug, Clone)]
 pub struct Transaction(helium_proto::BlockchainTxn);
 
@@ -1228,9 +1244,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_swap_over_the_priority_fee_cap_is_refused_before_signing() {
-        use helium_lib::solana_sdk::{
-            compute_budget::ComputeBudgetInstruction,
-            message::{Message, VersionedMessage},
+        use helium_lib::{
+            solana_sdk::{
+                compute_budget::ComputeBudgetInstruction,
+                message::{Message, VersionedMessage},
+            },
+            verify::{EnvelopeError, VerifyError},
         };
         let (opts, api, rpc, data, _) = swap_commit_fixture(true);
         // About a whole SOL in priority fee, far past the cap.
@@ -1253,8 +1272,8 @@ mod tests {
             .expect_err("the fee is over the cap");
         assert!(
             matches!(
-                err.downcast_ref::<verify::VerifyError>(),
-                Some(verify::VerifyError::PriorityFee { .. })
+                err.downcast_ref::<VerifyError>(),
+                Some(VerifyError::Envelope(EnvelopeError::PriorityFee { .. }))
             ),
             "{err:?}"
         );
@@ -1297,6 +1316,11 @@ mod tests {
 /// from one that is merely defined.
 #[cfg(test)]
 mod guard_call_sites {
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+    };
+
     /// The command's own code: line comments removed, so a guard named in
     /// prose does not read as a guard that is called (`:` before `//` keeps a
     /// URL intact), and everything from the test module onward dropped, so a
@@ -1369,6 +1393,48 @@ mod guard_call_sites {
             .len(),
             1
         );
+    }
+
+    /// Every Rust source file under `dir`.
+    fn sources_under(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .expect("a source directory")
+            .map(|entry| entry.expect("a directory entry").path())
+            .flat_map(|path| match path.is_dir() {
+                true => sources_under(&path),
+                false => vec![path],
+            })
+            .filter(|path| path.extension().is_some_and(|extension| extension == "rs"))
+            .collect()
+    }
+
+    #[test]
+    fn commands_that_verify_a_response_read_it_with_its_loaded_accounts() {
+        // A command that decodes the response itself refuses an honest
+        // transaction whose checked account comes from a lookup table. This
+        // file is where `transactions_to_check` decodes it for the others.
+        let commands = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cmd");
+        let verifying: Vec<_> = sources_under(&commands)
+            .into_iter()
+            .filter(|path| *path != commands.join("mod.rs"))
+            .map(|path| {
+                let source = fs::read_to_string(&path).expect("a source file");
+                (path, strip_comments(&source))
+            })
+            .filter(|(_, code)| code.contains(".commit_via_api(") && code.contains("verify::"))
+            .collect();
+        assert!(!verifying.is_empty(), "no command verifies a response");
+        for (path, code) in verifying {
+            let name = path.display();
+            assert!(
+                !code.contains("decode_transactions") && !code.contains("sole_signable"),
+                "{name} decodes the response itself"
+            );
+            assert!(
+                !call_sites(&code, "transactions_to_check").is_empty(),
+                "{name} does not read the transactions to check"
+            );
+        }
     }
 
     #[test]

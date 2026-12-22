@@ -40,6 +40,9 @@ pub static CERT_URL_MAINNET_ENV: &str = "CERT_MAINNET_URL";
 /// Environment variable to override the devnet certificate URL.
 pub static CERT_URL_DEVNET_ENV: &str = "CERT_DEVNET_URL";
 
+/// `getMultipleAccounts` answers at most this many keys per call.
+pub(crate) const MAX_ACCOUNTS_PER_REQUEST: usize = 100;
+
 pub use crate::hotspot::cert::Client as CertClient;
 pub use solana_client::nonblocking::rpc_client::RpcClient as SolanaRpcClient;
 
@@ -105,7 +108,7 @@ impl GetAnchorAccount for SolanaRpcClient {
         }
 
         let accounts = stream::iter(pubkeys.to_vec())
-            .chunks(100)
+            .chunks(MAX_ACCOUNTS_PER_REQUEST)
             .map(|key_chunk| async move { get_accounts::<T>(self, &key_chunk).await })
             .buffered(5)
             .try_collect::<Vec<Vec<Option<T>>>>()

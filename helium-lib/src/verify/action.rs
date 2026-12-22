@@ -10,7 +10,10 @@
 //! about to authorize the result -- either by signing it, or by serving it to
 //! someone else who will.
 
-use super::{find_methods, instruction_program, NamedInstruction, VerifyError};
+use super::{
+    find_methods, instruction_program, ActionError, EnvelopeError, InvocationError,
+    NamedInstruction, ReadError, RequestError, VerifyError,
+};
 use crate::{
     asset,
     blockchain_api::types::{LatLng, OnboardDataOnlyHotspotRequest, UpdateInfoRequest},
@@ -133,7 +136,7 @@ impl<'a> Action<'a> {
                     return Ok(());
                 }
                 if program != id {
-                    return Err(VerifyError::UnexpectedProgram { program });
+                    return Err(InvocationError::UnexpectedProgram { program }.into());
                 }
                 let allowed = ix
                     .data
@@ -145,10 +148,11 @@ impl<'a> Action<'a> {
                 if allowed {
                     Ok(())
                 } else {
-                    Err(VerifyError::UnexpectedInstruction {
+                    Err(InvocationError::UnexpectedInstruction {
                         program,
                         tag: ix.data.first().copied(),
-                    })
+                    }
+                    .into())
                 }
             })
     }
@@ -163,7 +167,7 @@ impl<'a> Action<'a> {
         txs: &'t [VersionedTransaction],
     ) -> Result<NamedInstruction<'t>, VerifyError> {
         if txs.len() != 1 {
-            return Err(VerifyError::TransactionCount { found: txs.len() });
+            return Err(EnvelopeError::TransactionCount { found: txs.len() }.into());
         }
         self.holds_only(txs)?;
         one(txs, self.program, self.methods, self.name)
@@ -183,10 +187,11 @@ fn one<'a>(
 ) -> Result<NamedInstruction<'a>, VerifyError> {
     let mut found = find_methods(txs, program, methods)?;
     if found.len() != 1 {
-        return Err(VerifyError::ActionCount {
+        return Err(ActionError::Count {
             action,
             found: found.len(),
-        });
+        }
+        .into());
     }
     Ok(found.remove(0))
 }
@@ -201,12 +206,13 @@ fn account_is(
 ) -> Result<(), VerifyError> {
     let actual = ix.account(index)?;
     if actual != *expected {
-        return Err(VerifyError::ActionAccount {
+        return Err(ActionError::Account {
             action,
             role,
             expected: *expected,
             actual,
-        });
+        }
+        .into());
     }
     Ok(())
 }
@@ -216,14 +222,13 @@ fn account_is(
 fn args(ix: &NamedInstruction<'_>, action: &'static str) -> Result<serde_json::Value, VerifyError> {
     ix.args()
         .map(|args| args["args"].clone())
-        .ok_or(VerifyError::ActionUnreadable { action })
+        .ok_or(ReadError::Arguments { action }.into())
 }
 
 /// The hotspot a request names, by its helium public key.
 fn requested_hotspot(key: &str) -> Result<helium_crypto::PublicKey, VerifyError> {
-    key.parse().map_err(|_| VerifyError::RequestUnreadable {
-        field: "hotspot key",
-    })
+    key.parse()
+        .map_err(|err| ReadError::from(RequestError::HotspotKey(err)).into())
 }
 
 /// Refuse unless the Bubblegum instruction `ix` acts on `asset`.
@@ -232,8 +237,7 @@ fn requested_hotspot(key: &str) -> Result<helium_crypto::PublicKey, VerifyError>
 /// asset's id from the merkle tree and the leaf nonce the instruction carries,
 /// and verifies the proof against a leaf hashed with that id. An instruction
 /// whose tree and nonce do not derive to `asset` therefore cannot act on it,
-/// and one that does cannot act on anything else. A tree loaded from a lookup
-/// table cannot be read, and is refused.
+/// and one that does cannot act on anything else.
 fn assert_leaf_asset(
     ix: &NamedInstruction<'_>,
     tree_index: usize,
@@ -244,15 +248,16 @@ fn assert_leaf_asset(
     let nonce = ix
         .args()
         .and_then(|args| args["nonce"].as_u64())
-        .ok_or(VerifyError::ActionUnreadable { action })?;
+        .ok_or(ReadError::Arguments { action })?;
     let actual = asset::id_for_leaf(&tree, nonce);
     if actual != *asset {
-        return Err(VerifyError::ActionAccount {
+        return Err(ActionError::Account {
             action,
             role: "asset",
             expected: *asset,
             actual,
-        });
+        }
+        .into());
     }
     Ok(())
 }
@@ -305,11 +310,7 @@ pub fn assert_dc_mint(
     let (set, unset) = match amount.token {
         Token::Hnt => ("hnt_amount", "dc_amount"),
         Token::Dc => ("dc_amount", "hnt_amount"),
-        _ => {
-            return Err(VerifyError::RequestUnreadable {
-                field: "mint amount",
-            })
-        }
+        _ => return Err(ReadError::from(RequestError::MintAmount).into()),
     };
     let ix = Action::new(ACTION, KnownProgram::DataCredits, DC_MINT).sole(txs)?;
     account_is(&ix, DC_RECIPIENT_INDEX, recipient, ACTION, "recipient")?;
@@ -340,14 +341,15 @@ pub fn assert_dc_delegate(
     let args = args(&ix, ACTION)?;
     let actual = args["router_key"]
         .as_str()
-        .ok_or(VerifyError::ActionUnreadable { action: ACTION })?;
+        .ok_or(ReadError::Arguments { action: ACTION })?;
     if actual != router_key {
-        return Err(VerifyError::ActionValue {
+        return Err(ActionError::Value {
             action: ACTION,
             field: "router key",
             expected: router_key.to_string(),
             actual: actual.to_string(),
-        });
+        }
+        .into());
     }
     assert_arg_amount(&args, "amount", amount, ACTION)
 }
@@ -374,14 +376,15 @@ fn assert_arg_amount(
 ) -> Result<(), VerifyError> {
     let actual = args[field]
         .as_u64()
-        .ok_or(VerifyError::ActionUnreadable { action })?;
+        .ok_or(ReadError::Arguments { action })?;
     if actual != expected {
-        return Err(VerifyError::ActionValue {
+        return Err(ActionError::Value {
             action,
             field,
             expected: expected.to_string(),
             actual: actual.to_string(),
-        });
+        }
+        .into());
     }
     Ok(())
 }
@@ -395,7 +398,7 @@ fn assert_arg_unset(
     if args[field].is_null() {
         Ok(())
     } else {
-        Err(VerifyError::ActionUnrequested { action, field })
+        Err(ActionError::Unrequested { action, field }.into())
     }
 }
 
@@ -549,16 +552,17 @@ fn assert_asserted_location(
     action: &'static str,
 ) -> Result<(), VerifyError> {
     let expected = hotspot::cell_for(lat, lon)
-        .map_err(|_| VerifyError::ActionUnreadable { action })?
+        .map_err(|err| ReadError::from(RequestError::Location(err)))?
         .map(u64::from);
     let actual = args["location"].as_u64();
     if actual != expected {
-        return Err(VerifyError::ActionValue {
+        return Err(ActionError::Value {
             action,
             field: "location",
             expected: format!("{expected:?}"),
             actual: format!("{actual:?}"),
-        });
+        }
+        .into());
     }
     Ok(())
 }
@@ -578,7 +582,7 @@ pub fn assert_wraps_no(
     if find_methods(txs, program, methods)?.is_empty() {
         return Ok(());
     }
-    Err(VerifyError::ActionNotWrapped { action })
+    Err(ActionError::NotWrapped { action }.into())
 }
 
 /// The wrapped-action check for each action a proposal can carry.
@@ -622,7 +626,13 @@ pub mod wrapped {
 
 #[cfg(test)]
 mod tests {
-    use super::{super::JUPITER_AGGREGATOR_V6, *};
+    use super::{
+        super::{
+            lookup_table::{load_accounts, tests::compiled_with_table},
+            JUPITER_AGGREGATOR_V6,
+        },
+        *,
+    };
     use crate::{
         blockchain_api::types::{DataOnlyNetwork, DeviceType, UpdateInfoFeePayer},
         solana_sdk::{
@@ -719,10 +729,22 @@ mod tests {
 
     /// Asserts `result` is an error matching `pattern`.
     macro_rules! assert_refused {
-        ($result:expr, $pattern:pat) => {{
+        ($result:expr, $pattern:pat $(if $guard:expr)?) => {{
             let err = $result.expect_err("the transaction must be refused");
-            assert!(matches!(err, $pattern), "{err}");
+            assert!(matches!(err, $pattern $(if $guard)?), "{err}");
         }};
+    }
+
+    /// `t` compiled against a lookup table holding `addresses`: as a builder
+    /// returns it, and with its loaded accounts read.
+    fn table_loaded(
+        t: &VersionedTransaction,
+        addresses: Vec<Pubkey>,
+    ) -> (VersionedTransaction, VersionedTransaction) {
+        let (payer, ixs) = parts(t);
+        let (unread, tables) = compiled_with_table(&payer, &ixs, addresses);
+        let read = load_accounts(&unread, &tables).expect("a readable table");
+        (unread, read)
     }
 
     /// A System Program `Transfer` of `lamports` from `from` to a fresh key.
@@ -851,7 +873,7 @@ mod tests {
             let err = check(std::slice::from_ref(&drained))
                 .expect_err("a SOL transfer beside the action must be refused");
             assert!(
-                matches!(err, VerifyError::UnexpectedProgram { program } if program == KnownProgram::SystemProgram.id()),
+                matches!(err, VerifyError::Invocation(InvocationError::UnexpectedProgram { program }) if program == KnownProgram::SystemProgram.id()),
                 "{name}: {err}"
             );
         }
@@ -871,7 +893,7 @@ mod tests {
         let budget = txn(t.owner, &[compute_unit_limit(200_000)]);
         assert_refused!(
             assert_asset_transfer(&[t.tx(), budget], &t.asset(), &t.owner, &t.recipient),
-            VerifyError::TransactionCount { found: 2 }
+            VerifyError::Envelope(EnvelopeError::TransactionCount { found: 2 })
         );
     }
 
@@ -886,7 +908,7 @@ mod tests {
         );
         assert_refused!(
             assert_asset_transfer(&[with(&t.tx(), burn)], &t.asset(), &t.owner, &t.recipient),
-            VerifyError::UnexpectedInstruction { tag: Some(116), .. }
+            VerifyError::Invocation(InvocationError::UnexpectedInstruction { tag: Some(116), .. })
         );
     }
 
@@ -905,7 +927,7 @@ mod tests {
                 &t.owner,
                 &t.recipient
             ),
-            VerifyError::UnexpectedInstruction { tag: Some(1), .. }
+            VerifyError::Invocation(InvocationError::UnexpectedInstruction { tag: Some(1), .. })
         );
     }
 
@@ -984,10 +1006,10 @@ mod tests {
         let t = Transfer::new(Pubkey::new_unique(), Pubkey::new_unique());
         assert_refused!(
             assert_asset_transfer(&[t.tx()], &t.asset(), &t.owner, &Pubkey::new_unique()),
-            VerifyError::ActionAccount {
+            VerifyError::Action(ActionError::Account {
                 role: "recipient",
                 ..
-            }
+            })
         );
     }
 
@@ -996,10 +1018,10 @@ mod tests {
         let t = Transfer::new(Pubkey::new_unique(), Pubkey::new_unique());
         assert_refused!(
             assert_asset_transfer(&[t.tx()], &t.asset(), &Pubkey::new_unique(), &t.recipient),
-            VerifyError::ActionAccount {
+            VerifyError::Action(ActionError::Account {
                 role: "current owner",
                 ..
-            }
+            })
         );
     }
 
@@ -1010,7 +1032,7 @@ mod tests {
         let moved = Transfer { nonce: 43, ..t };
         assert_refused!(
             assert_asset_transfer(&[moved.tx()], &requested, &moved.owner, &moved.recipient),
-            VerifyError::ActionAccount { role: "asset", .. }
+            VerifyError::Action(ActionError::Account { role: "asset", .. })
         );
     }
 
@@ -1024,7 +1046,7 @@ mod tests {
         };
         assert_refused!(
             assert_asset_transfer(&[moved.tx()], &requested, &moved.owner, &moved.recipient),
-            VerifyError::ActionAccount { role: "asset", .. }
+            VerifyError::Action(ActionError::Account { role: "asset", .. })
         );
     }
 
@@ -1037,7 +1059,7 @@ mod tests {
         }
         assert_refused!(
             assert_asset_transfer(&[built], &t.asset(), &t.owner, &t.recipient),
-            VerifyError::LookupTable { .. }
+            VerifyError::Invocation(InvocationError::NotListed { .. })
         );
     }
 
@@ -1049,7 +1071,7 @@ mod tests {
         let built = tx(KnownProgram::Bubblegum, D_ASSET_TRANSFER, &[0, 1, 2], &a);
         assert_refused!(
             assert_asset_transfer(&[built], &t.asset(), &t.owner, &t.recipient),
-            VerifyError::ActionUnreadable { .. }
+            VerifyError::Read(ReadError::Arguments { .. })
         );
     }
 
@@ -1058,7 +1080,7 @@ mod tests {
         let (w, r) = (Pubkey::new_unique(), Pubkey::new_unique());
         assert_refused!(
             assert_asset_transfer(&[], &Pubkey::new_unique(), &w, &r),
-            VerifyError::TransactionCount { found: 0 }
+            VerifyError::Envelope(EnvelopeError::TransactionCount { found: 0 })
         );
     }
 
@@ -1068,7 +1090,7 @@ mod tests {
         let budget_only = txn(w, &[compute_unit_limit(200_000)]);
         assert_refused!(
             assert_asset_transfer(&[budget_only], &Pubkey::new_unique(), &w, &r),
-            VerifyError::ActionCount { found: 0, .. }
+            VerifyError::Action(ActionError::Count { found: 0, .. })
         );
     }
 
@@ -1077,7 +1099,7 @@ mod tests {
         let t = Transfer::new(Pubkey::new_unique(), Pubkey::new_unique());
         assert_refused!(
             assert_asset_transfer(&[doubled(&t.tx())], &t.asset(), &t.owner, &t.recipient),
-            VerifyError::ActionCount { found: 2, .. }
+            VerifyError::Action(ActionError::Count { found: 2, .. })
         );
     }
 
@@ -1097,7 +1119,7 @@ mod tests {
         let t = Transfer::new(Pubkey::new_unique(), Pubkey::new_unique());
         assert_refused!(
             wrapped::asset_transfer(&[t.tx()]),
-            VerifyError::ActionNotWrapped { .. }
+            VerifyError::Action(ActionError::NotWrapped { .. })
         );
         wrapped::asset_transfer(&[]).expect("a proposal that wraps its transfer");
     }
@@ -1146,7 +1168,7 @@ mod tests {
         let b = Burn::new(Pubkey::new_unique());
         assert_refused!(
             assert_asset_burn(&[b.tx()], &b.asset(), &Pubkey::new_unique()),
-            VerifyError::ActionAccount { role: "owner", .. }
+            VerifyError::Action(ActionError::Account { role: "owner", .. })
         );
     }
 
@@ -1157,7 +1179,7 @@ mod tests {
         let other = Burn { nonce: 8, ..b };
         assert_refused!(
             assert_asset_burn(&[other.tx()], &requested, &other.owner),
-            VerifyError::ActionAccount { role: "asset", .. }
+            VerifyError::Action(ActionError::Account { role: "asset", .. })
         );
     }
 
@@ -1166,7 +1188,7 @@ mod tests {
         let b = Burn::new(Pubkey::new_unique());
         assert_refused!(
             assert_asset_burn(&[doubled(&b.tx())], &b.asset(), &b.owner),
-            VerifyError::ActionCount { found: 2, .. }
+            VerifyError::Action(ActionError::Count { found: 2, .. })
         );
     }
 
@@ -1174,7 +1196,7 @@ mod tests {
     fn a_proposal_carrying_an_asset_burn_is_refused() {
         assert_refused!(
             wrapped::asset_burn(&[Burn::new(Pubkey::new_unique()).tx()]),
-            VerifyError::ActionNotWrapped { .. }
+            VerifyError::Action(ActionError::NotWrapped { .. })
         );
     }
 
@@ -1225,10 +1247,10 @@ mod tests {
         let built = dc_mint_tx(Pubkey::new_unique(), w, Some(5), None);
         assert_refused!(
             assert_dc_mint(&[built], &w, &p, &hnt(5)),
-            VerifyError::ActionAccount {
+            VerifyError::Action(ActionError::Account {
                 role: "recipient",
                 ..
-            }
+            })
         );
     }
 
@@ -1238,7 +1260,7 @@ mod tests {
         let built = dc_mint_tx(p, Pubkey::new_unique(), Some(5), None);
         assert_refused!(
             assert_dc_mint(&[built], &w, &p, &hnt(5)),
-            VerifyError::ActionAccount { role: "payer", .. }
+            VerifyError::Action(ActionError::Account { role: "payer", .. })
         );
     }
 
@@ -1247,10 +1269,10 @@ mod tests {
         let (w, p) = (Pubkey::new_unique(), Pubkey::new_unique());
         assert_refused!(
             assert_dc_mint(&[dc_mint_tx(p, w, Some(9), None)], &w, &p, &hnt(5)),
-            VerifyError::ActionValue {
+            VerifyError::Action(ActionError::Value {
                 field: "hnt_amount",
                 ..
-            }
+            })
         );
     }
 
@@ -1259,10 +1281,10 @@ mod tests {
         let (w, p) = (Pubkey::new_unique(), Pubkey::new_unique());
         assert_refused!(
             assert_dc_mint(&[dc_mint_tx(p, w, None, Some(9))], &w, &p, &dc(5)),
-            VerifyError::ActionValue {
+            VerifyError::Action(ActionError::Value {
                 field: "dc_amount",
                 ..
-            }
+            })
         );
     }
 
@@ -1271,10 +1293,10 @@ mod tests {
         let (w, p) = (Pubkey::new_unique(), Pubkey::new_unique());
         assert_refused!(
             assert_dc_mint(&[dc_mint_tx(p, w, Some(5), Some(9))], &w, &p, &hnt(5)),
-            VerifyError::ActionUnrequested {
+            VerifyError::Action(ActionError::Unrequested {
                 field: "dc_amount",
                 ..
-            }
+            })
         );
     }
 
@@ -1283,10 +1305,10 @@ mod tests {
         let (w, p) = (Pubkey::new_unique(), Pubkey::new_unique());
         assert_refused!(
             assert_dc_mint(&[dc_mint_tx(p, w, Some(9), Some(5))], &w, &p, &dc(5)),
-            VerifyError::ActionUnrequested {
+            VerifyError::Action(ActionError::Unrequested {
                 field: "hnt_amount",
                 ..
-            }
+            })
         );
     }
 
@@ -1296,9 +1318,7 @@ mod tests {
         let sol = TokenAmount::from_u64(Token::Sol, 5);
         assert_refused!(
             assert_dc_mint(&[dc_mint_tx(p, w, Some(5), None)], &w, &p, &sol),
-            VerifyError::RequestUnreadable {
-                field: "mint amount"
-            }
+            VerifyError::Read(ReadError::Request(RequestError::MintAmount))
         );
     }
 
@@ -1322,14 +1342,41 @@ mod tests {
     }
 
     #[test]
+    fn a_delegation_whose_sub_dao_is_loaded_from_a_lookup_table_is_accepted() {
+        let sd = Pubkey::new_unique();
+        let (unread, read) = table_loaded(&dc_delegate_tx(sd, ROUTER, 500), vec![sd]);
+        assert_refused!(
+            assert_dc_delegate(&[unread], &sd, ROUTER, 500),
+            VerifyError::Invocation(InvocationError::NotListed { .. })
+        );
+        assert_dc_delegate(&[read], &sd, ROUTER, 500).expect("the requested delegation");
+    }
+
+    #[test]
+    fn a_delegation_loading_another_subdao_from_a_lookup_table_is_refused() {
+        let (sd, other) = (Pubkey::new_unique(), Pubkey::new_unique());
+        // The table holds the requested sub-dao too, so what is refused is the
+        // entry the transaction loads.
+        let (_, read) = table_loaded(&dc_delegate_tx(other, ROUTER, 500), vec![sd, other]);
+        assert_refused!(
+            assert_dc_delegate(&[read], &sd, ROUTER, 500),
+            VerifyError::Action(ActionError::Account {
+                role: "sub-dao",
+                actual,
+                ..
+            }) if actual == other
+        );
+    }
+
+    #[test]
     fn a_delegation_to_another_router_is_refused() {
         let sd = Pubkey::new_unique();
         assert_refused!(
             assert_dc_delegate(&[dc_delegate_tx(sd, HOTSPOT, 500)], &sd, ROUTER, 500),
-            VerifyError::ActionValue {
+            VerifyError::Action(ActionError::Value {
                 field: "router key",
                 ..
-            }
+            })
         );
     }
 
@@ -1338,10 +1385,10 @@ mod tests {
         let sd = Pubkey::new_unique();
         assert_refused!(
             assert_dc_delegate(&[dc_delegate_tx(sd, ROUTER, 999)], &sd, ROUTER, 500),
-            VerifyError::ActionValue {
+            VerifyError::Action(ActionError::Value {
                 field: "amount",
                 ..
-            }
+            })
         );
     }
 
@@ -1354,10 +1401,10 @@ mod tests {
                 ROUTER,
                 500,
             ),
-            VerifyError::ActionAccount {
+            VerifyError::Action(ActionError::Account {
                 role: "sub-dao",
                 ..
-            }
+            })
         );
     }
 
@@ -1371,7 +1418,7 @@ mod tests {
         let t = tx(KnownProgram::DataCredits, D_DC_DELEGATE, &[0, 1, 2], &a);
         assert_refused!(
             assert_dc_delegate(&[t], &sd, ROUTER, 500),
-            VerifyError::ActionUnreadable { .. }
+            VerifyError::Read(ReadError::Arguments { .. })
         );
     }
 
@@ -1400,10 +1447,10 @@ mod tests {
         let w = Pubkey::new_unique();
         assert_refused!(
             assert_dc_burn(&[dc_burn_tx(w, 9_999)], &w, 1_000),
-            VerifyError::ActionValue {
+            VerifyError::Action(ActionError::Value {
                 field: "amount",
                 ..
-            }
+            })
         );
     }
 
@@ -1412,7 +1459,7 @@ mod tests {
         let w = Pubkey::new_unique();
         assert_refused!(
             assert_dc_burn(&[dc_burn_tx(Pubkey::new_unique(), 1_000)], &w, 1_000),
-            VerifyError::ActionAccount { role: "holder", .. }
+            VerifyError::Action(ActionError::Account { role: "holder", .. })
         );
     }
 
@@ -1459,6 +1506,20 @@ mod tests {
     }
 
     #[test]
+    fn a_cleared_rewards_destination_loaded_from_a_lookup_table_is_accepted() {
+        // The default key a destination is cleared to is the System Program's,
+        // which the common lookup table holds.
+        let (w, a) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let cleared = Pubkey::default();
+        let (unread, read) = table_loaded(&destination_tx(&a, w, cleared), vec![cleared]);
+        assert_refused!(
+            assert_rewards_destination(&[unread], TOKEN, &a, &w, &cleared),
+            VerifyError::Invocation(InvocationError::NotListed { .. })
+        );
+        assert_rewards_destination(&[read], TOKEN, &a, &w, &cleared).expect("the requested clear");
+    }
+
+    #[test]
     fn a_rewards_destination_creating_its_own_recipient_is_accepted() {
         let (w, d, a) = (
             Pubkey::new_unique(),
@@ -1492,10 +1553,10 @@ mod tests {
         );
         assert_refused!(
             assert_rewards_destination(&[built], TOKEN, &a, &w, &d),
-            VerifyError::ActionAccount {
+            VerifyError::Action(ActionError::Account {
                 role: "initialized recipient",
                 ..
-            }
+            })
         );
     }
 
@@ -1505,10 +1566,10 @@ mod tests {
         let built = destination_tx(&Pubkey::new_unique(), w, d);
         assert_refused!(
             assert_rewards_destination(&[built], TOKEN, &Pubkey::new_unique(), &w, &d),
-            VerifyError::ActionAccount {
+            VerifyError::Action(ActionError::Account {
                 role: "recipient",
                 ..
-            }
+            })
         );
     }
 
@@ -1522,10 +1583,10 @@ mod tests {
         let built = destination_tx(&a, w, d);
         assert_refused!(
             assert_rewards_destination(&[built], ClaimableToken::Mobile, &a, &w, &d),
-            VerifyError::ActionAccount {
+            VerifyError::Action(ActionError::Account {
                 role: "recipient",
                 ..
-            }
+            })
         );
     }
 
@@ -1538,7 +1599,7 @@ mod tests {
         );
         assert_refused!(
             assert_rewards_destination(&[doubled(&destination_tx(&a, w, d))], TOKEN, &a, &w, &d),
-            VerifyError::ActionCount { found: 2, .. }
+            VerifyError::Action(ActionError::Count { found: 2, .. })
         );
     }
 
@@ -1552,10 +1613,10 @@ mod tests {
         let built = destination_tx(&a, w, Pubkey::new_unique());
         assert_refused!(
             assert_rewards_destination(&[built], TOKEN, &a, &w, &d),
-            VerifyError::ActionAccount {
+            VerifyError::Action(ActionError::Account {
                 role: "destination",
                 ..
-            }
+            })
         );
     }
 
@@ -1569,10 +1630,10 @@ mod tests {
         let built = destination_tx(&a, Pubkey::new_unique(), d);
         assert_refused!(
             assert_rewards_destination(&[built], TOKEN, &a, &w, &d),
-            VerifyError::ActionAccount {
+            VerifyError::Action(ActionError::Account {
                 role: "authority",
                 ..
-            }
+            })
         );
     }
 
@@ -1599,10 +1660,10 @@ mod tests {
         let h = hotspot(HOTSPOT);
         assert_refused!(
             assert_hotspot_issue(&[issue_tx(&h, Pubkey::new_unique())], &h, &w),
-            VerifyError::ActionAccount {
+            VerifyError::Action(ActionError::Account {
                 role: "recipient",
                 ..
-            }
+            })
         );
     }
 
@@ -1615,10 +1676,10 @@ mod tests {
                 &hotspot(HOTSPOT),
                 &w
             ),
-            VerifyError::ActionAccount {
+            VerifyError::Action(ActionError::Account {
                 role: "key-to-asset",
                 ..
-            }
+            })
         );
     }
 
@@ -1714,10 +1775,10 @@ mod tests {
         let built = onboard_tx(iot_info(HOTSPOT), w, Some(cell(51.5074, -0.1278)));
         assert_refused!(
             assert_hotspot_onboard(&[built], &w, &home_onboard_request(w)),
-            VerifyError::ActionValue {
+            VerifyError::Action(ActionError::Value {
                 field: "location",
                 ..
-            }
+            })
         );
     }
 
@@ -1730,7 +1791,7 @@ mod tests {
                 &w,
                 &home_onboard_request(w)
             ),
-            VerifyError::ActionAccount { role: "owner", .. }
+            VerifyError::Action(ActionError::Account { role: "owner", .. })
         );
     }
 
@@ -1740,10 +1801,10 @@ mod tests {
         let built = onboard_tx(iot_info(OTHER_HOTSPOT), w, Some(cell(LAT, LON)));
         assert_refused!(
             assert_hotspot_onboard(&[built], &w, &home_onboard_request(w)),
-            VerifyError::ActionAccount {
+            VerifyError::Action(ActionError::Account {
                 role: "hotspot info",
                 ..
-            }
+            })
         );
     }
 
@@ -1756,7 +1817,7 @@ mod tests {
         };
         assert_refused!(
             assert_hotspot_onboard(&[home_onboard_tx(w)], &w, &mobile),
-            VerifyError::UnexpectedInstruction { .. }
+            VerifyError::Invocation(InvocationError::UnexpectedInstruction { .. })
         );
     }
 
@@ -1769,7 +1830,20 @@ mod tests {
                 &w,
                 &onboard_request(w, "not-a-key", Some(LAT), Some(LON))
             ),
-            VerifyError::RequestUnreadable { .. }
+            VerifyError::Read(ReadError::Request(RequestError::HotspotKey(_)))
+        );
+    }
+
+    #[test]
+    fn an_onboard_request_with_half_a_location_is_refused() {
+        let w = Pubkey::new_unique();
+        assert_refused!(
+            assert_hotspot_onboard(
+                &[home_onboard_tx(w)],
+                &w,
+                &onboard_request(w, HOTSPOT, Some(LAT), None)
+            ),
+            VerifyError::Read(ReadError::Request(RequestError::Location(_)))
         );
     }
 
@@ -1782,10 +1856,10 @@ mod tests {
                 &w,
                 &onboard_request(w, HOTSPOT, None, None)
             ),
-            VerifyError::ActionValue {
+            VerifyError::Action(ActionError::Value {
                 field: "location",
                 ..
-            }
+            })
         );
     }
 
@@ -1895,10 +1969,10 @@ mod tests {
         );
         assert_refused!(
             assert_hotspot_update(&[built], &w, &home_update_request(w)),
-            VerifyError::ActionValue {
+            VerifyError::Action(ActionError::Value {
                 field: "location",
                 ..
-            }
+            })
         );
     }
 
@@ -1908,7 +1982,7 @@ mod tests {
         let built = update_tx(iot_info(HOTSPOT), w, Some(cell(LAT, LON)), None, Some(30));
         assert_refused!(
             assert_hotspot_update(&[built], &w, &home_update_request(w)),
-            VerifyError::ActionUnrequested { field: "gain", .. }
+            VerifyError::Action(ActionError::Unrequested { field: "gain", .. })
         );
     }
 
@@ -1922,10 +1996,10 @@ mod tests {
                 &w,
                 &update_request(w, HOTSPOT, Some((LAT, LON)), Some(3.0), None)
             ),
-            VerifyError::ActionUnrequested {
+            VerifyError::Action(ActionError::Unrequested {
                 field: "elevation",
                 ..
-            }
+            })
         );
     }
 
@@ -1951,7 +2025,7 @@ mod tests {
                 &w,
                 &home_update_request(w)
             ),
-            VerifyError::ActionAccount { role: "owner", .. }
+            VerifyError::Action(ActionError::Account { role: "owner", .. })
         );
     }
 
@@ -1961,10 +2035,10 @@ mod tests {
         let built = update_tx(iot_info(OTHER_HOTSPOT), w, Some(cell(LAT, LON)), None, None);
         assert_refused!(
             assert_hotspot_update(&[built], &w, &home_update_request(w)),
-            VerifyError::ActionAccount {
+            VerifyError::Action(ActionError::Account {
                 role: "hotspot info",
                 ..
-            }
+            })
         );
     }
 
@@ -1977,7 +2051,7 @@ mod tests {
         };
         assert_refused!(
             assert_hotspot_update(&[home_update_tx(w)], &w, &mobile),
-            VerifyError::UnexpectedInstruction { .. }
+            VerifyError::Invocation(InvocationError::UnexpectedInstruction { .. })
         );
     }
 
@@ -1986,7 +2060,7 @@ mod tests {
         let w = Pubkey::new_unique();
         assert_refused!(
             assert_hotspot_update(&[doubled(&home_update_tx(w))], &w, &home_update_request(w)),
-            VerifyError::ActionCount { found: 2, .. }
+            VerifyError::Action(ActionError::Count { found: 2, .. })
         );
     }
 }

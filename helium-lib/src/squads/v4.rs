@@ -7,7 +7,7 @@ use super::{
     MultisigKey, ProposalSummary, ProposalVotes, VaultKey, Version,
 };
 use crate::{
-    client::SolanaRpcClient,
+    client::{SolanaRpcClient, MAX_ACCOUNTS_PER_REQUEST},
     error::{DecodeError, Error},
     keypair::Pubkey,
     programs::KnownProgram,
@@ -321,8 +321,8 @@ pub async fn list_open_proposals<C: AsRef<SolanaRpcClient>>(
     let mut entries: Vec<super::ProposalListEntry> = Vec::new();
     let rpc_url = rpc.url();
     for (idx_chunk, pda_chunk) in indices
-        .chunks(super::MAX_GET_ACCOUNTS)
-        .zip(pdas.chunks(super::MAX_GET_ACCOUNTS))
+        .chunks(MAX_ACCOUNTS_PER_REQUEST)
+        .zip(pdas.chunks(MAX_ACCOUNTS_PER_REQUEST))
     {
         let accounts = super::raw_get_multiple_accounts(&rpc_url, pda_chunk).await?;
         for ((idx, pda), maybe_account) in idx_chunk.iter().zip(pda_chunk).zip(accounts) {

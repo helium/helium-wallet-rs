@@ -1,6 +1,11 @@
 use crate::{
-    anchor_lang::AccountDeserialize, client::SolanaRpcClient, dao::Dao, entity_key::AsEntityKey,
-    error::Error, helium_entity_manager::accounts::KeyToAssetV0, keypair::Pubkey,
+    anchor_lang::AccountDeserialize,
+    client::{SolanaRpcClient, MAX_ACCOUNTS_PER_REQUEST},
+    dao::Dao,
+    entity_key::AsEntityKey,
+    error::Error,
+    helium_entity_manager::accounts::KeyToAssetV0,
+    keypair::Pubkey,
     solana_sdk::account::Account,
 };
 use futures::{stream, StreamExt, TryFutureExt, TryStreamExt};
@@ -132,8 +137,7 @@ impl KtaCache {
         };
 
         let mut missing_accounts = stream::iter(missing_keys.clone())
-            // Chunk into documented max keys to pass to getMultipleAccounts
-            .chunks(100)
+            .chunks(MAX_ACCOUNTS_PER_REQUEST)
             .map(|key_chunk| async move {
                 self.solana_client
                     .get_multiple_accounts(key_chunk.as_slice())

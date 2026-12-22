@@ -58,7 +58,7 @@ impl Cmd {
             .await?;
         let wallet = signer.pubkey();
         verify::assert_dc_mint(
-            &response.decode_transactions()?,
+            &transactions_to_check(&client, &response).await?,
             &wallet,
             &self.payee.unwrap_or(wallet),
             &amount,

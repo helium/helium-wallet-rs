@@ -14,7 +14,7 @@ pub fn task_queue_authority_key(task_queue_key: &Pubkey, queue_authority: &Pubke
     tuktuk::task_queue::task_queue_authority_key(task_queue_key, queue_authority)
 }
 
-// ---- Local transaction construction (`txn` feature) ----
+// ---- Local transaction construction ----
 
 use crate::{
     client::{DasClient, GetAnchorAccount, SolanaRpcClient},

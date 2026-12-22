@@ -17,7 +17,7 @@ pub mod client;
 
 /// Helium DAO and sub-DAO account lookups.
 pub mod dao;
-/// Data-credit minting. Requires the `txn` feature.
+/// Data-credit minting.
 pub mod dc;
 /// Entity key encoding for hotspots and other network entities.
 pub mod entity_key;
@@ -29,12 +29,11 @@ pub mod hotspot;
 pub mod keypair;
 /// Key-to-asset (KTA) account lookups and caching.
 pub mod kta;
-/// Versioned-message assembly with address lookup tables. Requires the `txn`
-/// feature.
+/// Versioned-message assembly with address lookup tables.
 pub mod message;
-/// Priority-fee bounds, plus compute-budget and fee-estimation helpers. The
-/// bounds are always available so callers can hold a server-built transaction
-/// to the same ceiling the local builder applies; the helpers need `txn`.
+/// Priority-fee bounds, plus compute-budget and fee-estimation helpers. A
+/// caller can hold a server-built transaction to the same ceiling the local
+/// builder applies.
 pub mod priority_fee;
 /// Anchor program ID and account definitions.
 pub mod programs;
@@ -71,8 +70,6 @@ pub use solana_transaction_status;
 pub use tuktuk_sdk;
 
 /// Options controlling transaction priority fees and address lookup tables.
-///
-/// Requires the `txn` feature.
 pub struct TransactionOpts {
     /// Minimum priority fee in micro-lamports per compute unit.
     pub min_priority_fee: u64,

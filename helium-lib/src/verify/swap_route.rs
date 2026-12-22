@@ -69,10 +69,13 @@
 //! a refused transaction is never signed and the RPC node that simulates it
 //! never holds a signed copy.
 
-use super::{compute_budget_settings, JUPITER_AGGREGATOR_V6, MAX_COMPUTE_UNIT_LIMIT};
+use super::{
+    compute_budget_settings, lookup_table::loaded_addresses, LookupTableError,
+    JUPITER_AGGREGATOR_V6, MAX_COMPUTE_UNIT_LIMIT,
+};
 use crate::{
     blockchain_api::{bounded_text, types::SwapQuote, BlockchainApiError},
-    client::SolanaRpcClient,
+    client::{SolanaRpcClient, MAX_ACCOUNTS_PER_REQUEST},
     error::DecodeError,
     keypair::Pubkey,
     priority_fee::MAX_PRIORITY_FEE,
@@ -105,15 +108,13 @@ use anchor_spl::token::spl_token::{
     state::{Account as TokenAccount, Multisig},
 };
 use serde_json::Value;
-use solana_address_lookup_table_interface::{
-    program as address_lookup_table, state::AddressLookupTable,
-};
 use solana_transaction_status::{
     UiInnerInstructions, UiInstruction, UiParsedInstruction, UiTransactionEncoding,
 };
 use std::{
     collections::{BTreeSet, HashMap},
     future::Future,
+    num::ParseIntError,
     time::Duration,
 };
 
@@ -139,8 +140,6 @@ const TOKEN_2022_ACCOUNT_TYPE: u8 = 2;
 /// first has an `id: u8`).
 const ROUTE_V2: [u8; 8] = [0xbb, 0x64, 0xfa, 0xcc, 0x31, 0xc4, 0xaf, 0x14];
 const SHARED_ACCOUNTS_ROUTE_V2: [u8; 8] = [0xd1, 0x98, 0x53, 0x93, 0x7c, 0xfe, 0xd8, 0xe9];
-/// `getMultipleAccounts` answers at most this many keys per call.
-const MAX_ACCOUNTS_PER_REQUEST: usize = 100;
 /// The most characters of quote text a refusal carries.
 const MAX_ERROR_BODY_LEN: usize = 200;
 /// How many more times a slot-pinned request (one accounts chunk, or the
@@ -261,7 +260,10 @@ pub enum SwapRefusal {
     #[error("swap refused: quote minimum output {threshold} is below the requested minimum {min_output}")]
     ThresholdBelowMinimum { threshold: u64, min_output: u64 },
     #[error("swap refused: quote {field} is missing or malformed")]
-    QuoteMalformed { field: &'static str },
+    QuoteMalformed {
+        field: &'static str,
+        source: ParseIntError,
+    },
     #[error("swap refused: quote minimum output {threshold} is below {min_out}, the least {slippage_bps} bps of slippage allows on {out_amount}")]
     ThresholdBelowSlippage {
         threshold: u64,
@@ -286,7 +288,10 @@ pub enum SwapRefusal {
     #[error("swap refused: the transaction is {size} bytes, over the {limit} byte limit")]
     TransactionTooLarge { size: u64, limit: u64 },
     #[error("swap refused: lookup table {table} could not be resolved")]
-    LookupTableUnresolved { table: Pubkey },
+    LookupTableUnresolved {
+        table: Pubkey,
+        source: LookupTableError,
+    },
     #[error(
         "swap refused: instruction {index} references an account the transaction does not hold"
     )]
@@ -624,7 +629,7 @@ pub(crate) fn check_quote(quote: &SwapQuote, request: &SwapTerms) -> Result<u64,
     fn amount(field: &'static str, value: &str) -> Result<u64, SwapRefusal> {
         value
             .parse()
-            .map_err(|_| SwapRefusal::QuoteMalformed { field })
+            .map_err(|source| SwapRefusal::QuoteMalformed { field, source })
     }
 
     same(
@@ -684,9 +689,7 @@ pub(crate) struct ResolvedAccounts {
 }
 
 /// Resolve `message`'s lookup tables from `tables`, the accounts fetched for
-/// them in lookup order. A table that is missing, not owned by the lookup
-/// table program, undecodable, or too short for an index is refused: a guess
-/// would misalign every index after it.
+/// them in lookup order. A table [`loaded_addresses`] cannot read is refused.
 pub(crate) fn resolve_accounts(
     message: &VersionedMessage,
     tables: &[Option<Account>],
@@ -707,44 +710,16 @@ pub(crate) fn resolve_accounts(
         .map(|(_, key)| *key)
         .collect();
 
-    let lookups = message.address_table_lookups().unwrap_or_default();
-    let mut lookup_writable = Vec::new();
-    let mut lookup_readonly = Vec::new();
-    for (index, lookup) in lookups.iter().enumerate() {
-        let account = tables
-            .get(index)
-            .and_then(Option::as_ref)
-            .filter(|account| account.owner == address_lookup_table::ID)
-            .ok_or_else(|| unresolved_table(lookup.account_key))?;
-        let table = AddressLookupTable::deserialize(&account.data)
-            .map_err(|_| unresolved_table(lookup.account_key))?;
-        let entry = |position: &u8| {
-            table
-                .addresses
-                .get(usize::from(*position))
-                .copied()
-                .ok_or_else(|| unresolved_table(lookup.account_key))
-        };
-        for position in &lookup.writable_indexes {
-            lookup_writable.push(entry(position)?);
-        }
-        for position in &lookup.readonly_indexes {
-            lookup_readonly.push(entry(position)?);
-        }
-    }
-
-    writable.extend_from_slice(&lookup_writable);
+    let loaded = loaded_addresses(message, tables.iter().map(Option::as_ref))
+        .map_err(|(table, source)| SwapRefusal::LookupTableUnresolved { table, source })?;
+    writable.extend_from_slice(&loaded.writable);
     let keys = static_keys
         .iter()
         .copied()
-        .chain(lookup_writable)
-        .chain(lookup_readonly)
+        .chain(loaded.writable)
+        .chain(loaded.readonly)
         .collect();
     Ok(ResolvedAccounts { keys, writable })
-}
-
-fn unresolved_table(table: Pubkey) -> SwapRefusal {
-    SwapRefusal::LookupTableUnresolved { table }
 }
 
 /// The compute budget a transaction requests.
@@ -1170,17 +1145,17 @@ pub(crate) mod tests {
         signature::NullSigner,
         signer::Signer,
     };
-    use crate::verify::COMPUTE_UNIT_PRICE_TAG;
+    use crate::verify::{lookup_table::tests::table_account, COMPUTE_UNIT_PRICE_TAG};
     use anchor_spl::token::spl_token::state::AccountState;
     use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
     use serde::Deserialize;
     use serde_json::{json, Value};
-    use solana_address_lookup_table_interface::state::LookupTableMeta;
+    use solana_address_lookup_table_interface::state::AddressLookupTable;
     use std::sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     };
-    use std::{borrow::Cow, collections::BTreeMap, ops::RangeInclusive, str::FromStr};
+    use std::{collections::BTreeMap, ops::RangeInclusive, str::FromStr};
 
     const HNT: Pubkey = pubkey!("hntyVP6YFm1Hg25TN9WGLqM12b8TQmcknKrdu1oxWux");
     const USDC: Pubkey = pubkey!("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
@@ -1249,19 +1224,7 @@ pub(crate) mod tests {
         for (index, address) in entries {
             addresses[index.parse::<usize>().expect("fixture table index")] = key(address);
         }
-        let data = AddressLookupTable {
-            meta: LookupTableMeta::default(),
-            addresses: Cow::Owned(addresses),
-        }
-        .serialize_for_tests()
-        .expect("serialize lookup table");
-        Account {
-            lamports: 1,
-            data,
-            owner: address_lookup_table::ID,
-            executable: false,
-            rent_epoch: u64::MAX,
-        }
+        table_account(addresses)
     }
 
     /// Recorded chain state: `pre` answers account reads (lookup tables
@@ -1705,12 +1668,16 @@ pub(crate) mod tests {
         assert!(matches!(
             check_quote(&quote, &request),
             Err(SwapRefusal::QuoteMalformed {
-                field: "otherAmountThreshold"
+                field: "otherAmountThreshold",
+                ..
             })
         ));
         assert!(matches!(
             quote_field(|quote, _| quote.out_amount = "lots".to_string()),
-            SwapRefusal::QuoteMalformed { field: "outAmount" }
+            SwapRefusal::QuoteMalformed {
+                field: "outAmount",
+                ..
+            }
         ));
     }
 
@@ -1723,7 +1690,7 @@ pub(crate) mod tests {
         case.chain.pre.remove(&table);
         assert!(matches!(
             case.refusal().await,
-            SwapRefusal::LookupTableUnresolved { table: refused } if refused == table
+            SwapRefusal::LookupTableUnresolved { table: refused, .. } if refused == table
         ));
     }
 
@@ -1752,12 +1719,7 @@ pub(crate) mod tests {
         let account = case.chain.pre.get_mut(&lookup.account_key).expect("table");
         let table = AddressLookupTable::deserialize(&account.data).expect("table");
         let addresses = table.addresses[..usize::from(highest)].to_vec();
-        account.data = AddressLookupTable {
-            meta: LookupTableMeta::default(),
-            addresses: Cow::Owned(addresses),
-        }
-        .serialize_for_tests()
-        .expect("serialize");
+        *account = table_account(addresses);
         assert!(matches!(
             case.refusal().await,
             SwapRefusal::LookupTableUnresolved { .. }

@@ -51,7 +51,7 @@ pub enum Error {
     BlockchainApi(#[from] blockchain_api::BlockchainApiError),
     #[error("squads: {0}")]
     Squads(#[from] squads::SquadsError),
-    #[error("verify: {0}")]
+    #[error(transparent)]
     Verify(#[from] verify::VerifyError),
     /// Asset owner doesn't match the caller's expectation. Surfaced by
     /// owner pre-checks (e.g. the Squads-mode asset/hotspot wrappers,

@@ -10,9 +10,9 @@
 //! address cannot be used again, so an entry read at finalized commitment is
 //! the one the transaction loads if it lands.
 
-use super::{instruction_program, swap_route::MAX_ACCOUNTS_PER_REQUEST, VerifyError};
+use super::{instruction_program, VerifyError};
 use crate::{
-    client::SolanaRpcClient,
+    client::{SolanaRpcClient, MAX_ACCOUNTS_PER_REQUEST},
     keypair::Pubkey,
     solana_sdk::{
         account::Account,
@@ -160,7 +160,7 @@ pub(super) mod tests {
     };
     use serde_json::{json, Value};
     use solana_address_lookup_table_interface::state::LookupTableMeta;
-    use std::{borrow::Cow, sync::Arc};
+    use std::{borrow::Cow, slice, sync::Arc};
 
     /// The on-chain account of a lookup table holding `addresses`.
     pub(in crate::verify) fn table_account(addresses: Vec<Pubkey>) -> Account {
@@ -444,7 +444,7 @@ pub(super) mod tests {
         // The "fails" mock answers every request with an error.
         let client = Arc::new(SolanaRpcClient::new_mock("fails".to_string()));
         let (_, with_table, _) = mixed();
-        with_loaded_accounts(&client, std::slice::from_ref(&with_table))
+        with_loaded_accounts(&client, slice::from_ref(&with_table))
             .await
             .expect_err("a table has to be requested");
 
@@ -452,7 +452,7 @@ pub(super) mod tests {
         if let VersionedMessage::V0(message) = &mut without.message {
             message.address_table_lookups.clear();
         }
-        let read = with_loaded_accounts(&client, std::slice::from_ref(&without))
+        let read = with_loaded_accounts(&client, slice::from_ref(&without))
             .await
             .expect("nothing to request");
         assert_eq!(read[0].message, without.message);

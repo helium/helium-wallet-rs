@@ -36,9 +36,9 @@ const DEFAULT_COMPUTE_UNITS_PER_IX: u64 = 200_000;
 /// A transaction that fails a check.
 #[derive(Debug, thiserror::Error)]
 pub enum VerifyError {
-    /// A program or account index points past the static keys, so it resolves
-    /// through a lookup table and cannot be checked.
-    #[error("{what} is loaded from a lookup table and cannot be verified")]
+    /// A program or account index points past the static keys: it is loaded from
+    /// a lookup table that was not read, or names no account at all.
+    #[error("{what} is not listed in the transaction and cannot be verified")]
     LookupTable { what: &'static str },
     /// A lookup table the transaction names is missing, is not a lookup table,
     /// or is too short for a position the transaction loads from it.
@@ -123,7 +123,8 @@ pub enum VerifyError {
     /// The transaction destroys a different amount than was asked for.
     #[error("the transaction burns {actual}, not the requested {expected}")]
     BurnDiffers { expected: u64, actual: u64 },
-    /// Instruction data is too short to read a field the check needs.
+    /// An instruction's data or account list is too short to read a field the
+    /// check needs.
     #[error("{what} could not be read")]
     Malformed { what: &'static str },
 }
@@ -154,10 +155,9 @@ pub fn instruction_account(
     ix: &CompiledInstruction,
     slot: usize,
 ) -> Result<Pubkey, VerifyError> {
-    let index = *ix
-        .accounts
-        .get(slot)
-        .ok_or(VerifyError::LookupTable { what: "an account" })? as usize;
+    let index = *ix.accounts.get(slot).ok_or(VerifyError::Malformed {
+        what: "an instruction's account",
+    })? as usize;
     tx.message
         .static_account_keys()
         .get(index)
@@ -243,7 +243,9 @@ fn max_prioritization_fee(tx: &VersionedTransaction) -> u64 {
 /// a co-signature, which some actions legitimately carry.
 ///
 /// This is the preamble to every per-action check; those say what the
-/// transaction must *do*, this says what shape it has to arrive in.
+/// transaction must *do*, this says what shape it has to arrive in. Give those
+/// checks the [`with_loaded_accounts`] copy of the returned transaction, and
+/// sign the returned transaction itself.
 pub fn sole_signable(
     data: &crate::blockchain_api::types::TransactionData,
     sole_signer: Option<&Pubkey>,

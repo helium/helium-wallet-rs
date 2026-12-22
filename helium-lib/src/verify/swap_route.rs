@@ -140,7 +140,7 @@ const TOKEN_2022_ACCOUNT_TYPE: u8 = 2;
 const ROUTE_V2: [u8; 8] = [0xbb, 0x64, 0xfa, 0xcc, 0x31, 0xc4, 0xaf, 0x14];
 const SHARED_ACCOUNTS_ROUTE_V2: [u8; 8] = [0xd1, 0x98, 0x53, 0x93, 0x7c, 0xfe, 0xd8, 0xe9];
 /// `getMultipleAccounts` answers at most this many keys per call.
-const MAX_ACCOUNTS_PER_REQUEST: usize = 100;
+pub(super) const MAX_ACCOUNTS_PER_REQUEST: usize = 100;
 /// The most characters of quote text a refusal carries.
 const MAX_ERROR_BODY_LEN: usize = 200;
 /// How many more times a slot-pinned request (one accounts chunk, or the

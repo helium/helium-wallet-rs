@@ -1313,6 +1313,11 @@ mod tests {
 /// from one that is merely defined.
 #[cfg(test)]
 mod guard_call_sites {
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+    };
+
     /// The command's own code: line comments removed, so a guard named in
     /// prose does not read as a guard that is called (`:` before `//` keeps a
     /// URL intact), and everything from the test module onward dropped, so a
@@ -1387,26 +1392,39 @@ mod guard_call_sites {
         );
     }
 
+    /// Every source file under `dir`.
+    fn sources_under(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .expect("a source directory")
+            .map(|entry| entry.expect("a directory entry").path())
+            .flat_map(|path| match path.is_dir() {
+                true => sources_under(&path),
+                false => vec![path],
+            })
+            .collect()
+    }
+
     #[test]
-    fn every_command_checks_transactions_with_their_loaded_accounts() {
+    fn commands_that_verify_a_response_read_it_with_its_loaded_accounts() {
         // A command that decodes the response itself refuses an honest
-        // transaction whose checked account comes from a lookup table.
-        for (name, source) in [
-            ("assets/burn.rs", include_str!("assets/burn.rs")),
-            ("assets/rewards.rs", include_str!("assets/rewards.rs")),
-            ("assets/transfer.rs", include_str!("assets/transfer.rs")),
-            ("burn.rs", include_str!("burn.rs")),
-            ("dc/burn.rs", include_str!("dc/burn.rs")),
-            ("dc/delegate.rs", include_str!("dc/delegate.rs")),
-            ("dc/mint.rs", include_str!("dc/mint.rs")),
-            ("hotspots/add.rs", include_str!("hotspots/add.rs")),
-            ("hotspots/update.rs", include_str!("hotspots/update.rs")),
-            ("transfer.rs", include_str!("transfer.rs")),
-        ] {
-            let code = strip_comments(source);
+        // transaction whose checked account comes from a lookup table. This
+        // file is where `transactions_to_check` decodes it for the others.
+        let commands = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cmd");
+        let verifying: Vec<_> = sources_under(&commands)
+            .into_iter()
+            .filter(|path| *path != commands.join("mod.rs"))
+            .map(|path| {
+                let source = fs::read_to_string(&path).expect("a source file");
+                (path, strip_comments(&source))
+            })
+            .filter(|(_, code)| code.contains(".commit_via_api(") && code.contains("verify::"))
+            .collect();
+        assert!(!verifying.is_empty(), "no command verifies a response");
+        for (path, code) in verifying {
+            let name = path.display();
             assert!(
-                !code.contains(".decode_transactions("),
-                "{name} checks transactions without their loaded accounts"
+                !code.contains(".decode_transactions(") && !code.contains("sole_signable("),
+                "{name} decodes the response itself"
             );
             assert!(
                 !call_sites(&code, "transactions_to_check").is_empty(),

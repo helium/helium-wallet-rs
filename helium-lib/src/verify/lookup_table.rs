@@ -6,10 +6,11 @@
 //! node, not from the service that built the transaction, and puts the loaded
 //! accounts where the checks read them.
 //!
-//! A table's entries can be added to but not changed, so an entry read here is
-//! the one the transaction loads when it lands.
+//! A table's entries can be added to but not changed, and a closed table's
+//! address cannot be used again, so an entry read at finalized commitment is
+//! the one the transaction loads if it lands.
 
-use super::{instruction_program, VerifyError};
+use super::{instruction_program, swap_route::MAX_ACCOUNTS_PER_REQUEST, VerifyError};
 use crate::{
     client::SolanaRpcClient,
     keypair::Pubkey,
@@ -20,6 +21,7 @@ use crate::{
     },
     Error,
 };
+use futures::{stream, StreamExt, TryStreamExt};
 use itertools::Itertools;
 use solana_address_lookup_table_interface::{
     program as address_lookup_table, state::AddressLookupTable,
@@ -46,16 +48,17 @@ pub async fn with_loaded_accounts<C: AsRef<SolanaRpcClient>>(
         .map(|lookup| lookup.account_key)
         .unique()
         .collect();
-    let tables = if addresses.is_empty() {
-        HashMap::new()
-    } else {
-        let accounts = client.as_ref().get_multiple_accounts(&addresses).await?;
-        addresses
-            .into_iter()
-            .zip(accounts)
-            .filter_map(|(address, account)| Some((address, account?)))
-            .collect()
-    };
+    let accounts = stream::iter(addresses.clone())
+        .chunks(MAX_ACCOUNTS_PER_REQUEST)
+        .map(|chunk| async move { client.as_ref().get_multiple_accounts(&chunk).await })
+        .buffered(5)
+        .try_collect::<Vec<_>>()
+        .await?;
+    let tables = addresses
+        .into_iter()
+        .zip(accounts.into_iter().flatten())
+        .filter_map(|(address, account)| Some((address, account?)))
+        .collect();
     txs.iter()
         .map(|tx| load_accounts(tx, &tables).map_err(Error::from))
         .collect()
@@ -142,8 +145,17 @@ pub(super) mod tests {
             AddressLookupTableAccount,
         },
     };
-    use crate::{b64, solana_client::rpc_request::RpcRequest, verify::instruction_account};
-    use serde_json::json;
+    use crate::{
+        b64,
+        solana_client::{
+            client_error,
+            rpc_client::RpcClientConfig,
+            rpc_request::{RpcError, RpcRequest},
+            rpc_sender::{RpcSender, RpcTransportStats},
+        },
+        verify::instruction_account,
+    };
+    use serde_json::{json, Value};
     use solana_address_lookup_table_interface::state::LookupTableMeta;
     use std::{borrow::Cow, sync::Arc};
 
@@ -299,22 +311,23 @@ pub(super) mod tests {
         );
     }
 
+    /// `account` as a node returns it.
+    fn rpc_account(account: &Account) -> Value {
+        json!({
+            "lamports": account.lamports,
+            "data": [b64::encode(&account.data), "base64"],
+            "owner": account.owner.to_string(),
+            "executable": account.executable,
+            "rentEpoch": account.rent_epoch,
+        })
+    }
+
     /// A client whose node answers a request for several accounts with
     /// `accounts`, in order.
     fn answering(accounts: &[Option<&Account>]) -> Arc<SolanaRpcClient> {
         let value: Vec<_> = accounts
             .iter()
-            .map(|account| {
-                account.map(|account| {
-                    json!({
-                        "lamports": account.lamports,
-                        "data": [b64::encode(&account.data), "base64"],
-                        "owner": account.owner.to_string(),
-                        "executable": account.executable,
-                        "rentEpoch": account.rent_epoch,
-                    })
-                })
-            })
+            .map(|account| account.map(rpc_account))
             .collect();
         let answer = json!({ "context": { "slot": 1 }, "value": value });
         Arc::new(SolanaRpcClient::new_mock_with_mocks(
@@ -354,6 +367,68 @@ pub(super) mod tests {
             ),
             "{err}"
         );
+    }
+
+    /// An RPC transport that answers every key asked for with the account in
+    /// `account`, and refuses a request for more keys than a node allows.
+    struct LimitedSender {
+        account: Value,
+    }
+
+    #[async_trait::async_trait]
+    impl RpcSender for LimitedSender {
+        async fn send(&self, _: RpcRequest, params: Value) -> client_error::Result<Value> {
+            match params[0].as_array().map(Vec::len) {
+                Some(keys @ 1..=100) => Ok(json!({
+                    "context": { "slot": 1 },
+                    "value": vec![self.account.clone(); keys],
+                })),
+                _ => Err(RpcError::ForUser("too many inputs".to_string()).into()),
+            }
+        }
+
+        fn get_transport_stats(&self) -> RpcTransportStats {
+            Default::default()
+        }
+
+        fn url(&self) -> String {
+            "limited".to_string()
+        }
+    }
+
+    #[tokio::test]
+    async fn more_tables_than_one_request_allows_are_all_read() {
+        let (_, tx, tables) = mixed();
+        let txs: Vec<_> = (0..=MAX_ACCOUNTS_PER_REQUEST)
+            .map(|_| {
+                let mut tx = tx.clone();
+                if let VersionedMessage::V0(message) = &mut tx.message {
+                    message.address_table_lookups[0].account_key = Pubkey::new_unique();
+                }
+                tx
+            })
+            .collect();
+        let table = tables.values().next().expect("one table");
+        let client = Arc::new(SolanaRpcClient::new_sender(
+            LimitedSender {
+                account: rpc_account(table),
+            },
+            RpcClientConfig::default(),
+        ));
+        let read = with_loaded_accounts(&client, &txs)
+            .await
+            .expect("every table is read");
+        assert_eq!(read.len(), txs.len());
+    }
+
+    #[test]
+    fn an_account_an_instruction_does_not_name_is_not_blamed_on_a_table() {
+        let (_, tx, tables) = mixed();
+        let read = load_accounts(&tx, &tables).expect("a readable table");
+        let ix = &read.message.instructions()[0];
+        let err = instruction_account(&read, ix, ix.accounts.len())
+            .expect_err("a position past the instruction's accounts");
+        assert!(matches!(err, VerifyError::Malformed { .. }), "{err}");
     }
 
     #[tokio::test]

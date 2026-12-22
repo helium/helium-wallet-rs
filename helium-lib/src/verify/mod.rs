@@ -6,12 +6,19 @@
 //! question about a decoded transaction, and callers compose them with whatever
 //! else they know about the action they asked for.
 //!
+//! A check that reads an account refuses one loaded from a lookup table, which
+//! the transaction names only by position. Pass a builder's transactions
+//! through [`verify::with_loaded_accounts`](crate::verify::with_loaded_accounts)
+//! first for those accounts to be checked like any other.
+//!
 //! Available without the `txn` feature, since a caller that no longer builds
 //! transactions still has to inspect them.
 
 mod action;
+mod lookup_table;
 pub mod swap_route;
 pub use action::*;
+pub use lookup_table::with_loaded_accounts;
 
 use std::collections::HashMap;
 
@@ -33,6 +40,10 @@ pub enum VerifyError {
     /// through a lookup table and cannot be checked.
     #[error("{what} is loaded from a lookup table and cannot be verified")]
     LookupTable { what: &'static str },
+    /// A lookup table the transaction names is missing, is not a lookup table,
+    /// or is too short for a position the transaction loads from it.
+    #[error("lookup table {table} could not be read")]
+    LookupTableUnresolved { table: Pubkey },
     /// A program outside the allowed set is invoked.
     #[error("transaction invokes {program}, which is not expected here")]
     UnexpectedProgram { program: Pubkey },
@@ -137,6 +148,7 @@ pub fn instruction_program(
 ///
 /// Fails when the account resolves through a lookup table, for the same reason
 /// as [`instruction_program`]: an unread account is not a checked one.
+/// [`with_loaded_accounts`] reads such accounts.
 pub fn instruction_account(
     tx: &VersionedTransaction,
     ix: &CompiledInstruction,
@@ -451,10 +463,8 @@ fn spl_transfer_amount(data: &[u8]) -> Result<u64, VerifyError> {
 ///
 /// The accounts that pin the outcome are the wallet's own token account as the
 /// source, the wallet as the authority, and each recipient's token account as
-/// the destination. Those are wallet-specific and are never packed into the
-/// shared lookup table, so they are always static keys. Requiring the source to
-/// be the wallet's `token` account fixes the mint without reading a mint
-/// account that might itself be table-loaded.
+/// the destination. Requiring the source to be the wallet's `token` account
+/// fixes the mint without reading a mint account.
 pub fn assert_spl_transfers(
     unsigned: &[VersionedTransaction],
     wallet: &Pubkey,

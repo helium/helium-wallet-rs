@@ -81,7 +81,7 @@ impl IotCmd {
         };
         let response = api.update_info(&request).await?;
         verify::assert_hotspot_update(
-            &response.decode_transactions()?,
+            &transactions_to_check(&client, &response).await?,
             &signer.pubkey(),
             &request,
         )?;
@@ -153,7 +153,7 @@ impl MobileCmd {
         };
         let response = api.update_info(&request).await?;
         verify::assert_hotspot_update(
-            &response.decode_transactions()?,
+            &transactions_to_check(&client, &response).await?,
             &signer.pubkey(),
             &request,
         )?;

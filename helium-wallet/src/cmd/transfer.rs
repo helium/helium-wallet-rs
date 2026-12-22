@@ -5,7 +5,7 @@ use crate::{
 use helium_lib::{
     anchor_spl::token::spl_token,
     blockchain_api::types::{
-        ApiTransactions, MultiTransferRequest, Recipient, TokenAmountInput, TokenTransferRequest,
+        MultiTransferRequest, Recipient, TokenAmountInput, TokenTransferRequest,
     },
     keypair::{serde_pubkey, Pubkey, Signer},
     programs::KnownProgram,
@@ -153,10 +153,10 @@ impl PayCmd {
         // instruction this cannot read, so it is instead held to moving nothing
         // at the top level: without that, a plain SPL transfer returned in place
         // of a proposal would drain the proposer's own wallet unverified.
+        let unsigned = transactions_to_check(&client, &response).await?;
         if is_proposal {
-            assert_wraps_no_transfer(&response.decode_transactions()?)?;
-        }
-        if !is_proposal {
+            assert_wraps_no_transfer(&unsigned)?;
+        } else {
             let expected: Vec<ExpectedTransfer> = payments
                 .iter()
                 .map(|(recipient, amount)| ExpectedTransfer {
@@ -164,7 +164,6 @@ impl PayCmd {
                     amount: amount.amount,
                 })
                 .collect();
-            let unsigned = response.transaction_data().decode_transactions()?;
             assert_transfers(&unsigned, &wallet, token, &expected)?;
         }
 

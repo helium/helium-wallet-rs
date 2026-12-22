@@ -135,7 +135,7 @@ impl RecipientInitCmd {
         // standing redirect the update path sets and is held to the same check.
         let wallet = signer.pubkey();
         verify::assert_rewards_destination(
-            &response.decode_transactions()?,
+            &transactions_to_check(&client, &response).await?,
             self.token,
             &requested_asset(&self.entity_key).await?,
             &wallet,
@@ -192,7 +192,7 @@ impl RecipientUpdateCmd {
             })
             .await?;
         verify::assert_rewards_destination(
-            &response.decode_transactions()?,
+            &transactions_to_check(&client, &response).await?,
             self.token,
             &requested_asset(&self.entity_key).await?,
             &signer.pubkey(),

@@ -123,7 +123,11 @@ async fn perform_add(
                 add_gateway_txn,
             })
             .await?;
-        verify::assert_hotspot_issue(&response.decode_transactions()?, &gateway, &signer.pubkey())?;
+        verify::assert_hotspot_issue(
+            &transactions_to_check(&client, &response).await?,
+            &gateway,
+            &signer.pubkey(),
+        )?;
         // The onboarding server co-signs issue with the ECC verifier; preserve
         // that signature and the server's blockhash when adding the owner's.
         commit
@@ -167,7 +171,7 @@ async fn perform_add(
         };
         let response = api.onboard_data_only_hotspot(&request).await?;
         verify::assert_hotspot_onboard(
-            &response.decode_transactions()?,
+            &transactions_to_check(&client, &response).await?,
             &signer.pubkey(),
             &request,
         )?;

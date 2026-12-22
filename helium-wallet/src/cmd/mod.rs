@@ -728,6 +728,22 @@ fn display_action_for_review(
     }
 }
 
+/// The transactions in `response`, for the [`verify`] checks to read: an
+/// account loaded from a lookup table is read from the wallet's own RPC node
+/// and checked like any other. They are never signed;
+/// [`CommitOpts::commit_via_api`] signs the ones in `response`.
+pub(crate) async fn transactions_to_check<C, R>(
+    rpc: &C,
+    response: &R,
+) -> Result<Vec<VersionedTransaction>>
+where
+    C: AsRef<SolanaRpcClient>,
+    R: ApiTransactions,
+{
+    let unsigned = response.transaction_data().decode_transactions()?;
+    Ok(verify::with_loaded_accounts(rpc, &unsigned).await?)
+}
+
 #[derive(Debug, Clone)]
 pub struct Transaction(helium_proto::BlockchainTxn);
 
@@ -1369,6 +1385,34 @@ mod guard_call_sites {
             .len(),
             1
         );
+    }
+
+    #[test]
+    fn every_command_checks_transactions_with_their_loaded_accounts() {
+        // A command that decodes the response itself refuses an honest
+        // transaction whose checked account comes from a lookup table.
+        for (name, source) in [
+            ("assets/burn.rs", include_str!("assets/burn.rs")),
+            ("assets/rewards.rs", include_str!("assets/rewards.rs")),
+            ("assets/transfer.rs", include_str!("assets/transfer.rs")),
+            ("burn.rs", include_str!("burn.rs")),
+            ("dc/burn.rs", include_str!("dc/burn.rs")),
+            ("dc/delegate.rs", include_str!("dc/delegate.rs")),
+            ("dc/mint.rs", include_str!("dc/mint.rs")),
+            ("hotspots/add.rs", include_str!("hotspots/add.rs")),
+            ("hotspots/update.rs", include_str!("hotspots/update.rs")),
+            ("transfer.rs", include_str!("transfer.rs")),
+        ] {
+            let code = strip_comments(source);
+            assert!(
+                !code.contains(".decode_transactions("),
+                "{name} checks transactions without their loaded accounts"
+            );
+            assert!(
+                !call_sites(&code, "transactions_to_check").is_empty(),
+                "{name} does not read the transactions to check"
+            );
+        }
     }
 
     #[test]

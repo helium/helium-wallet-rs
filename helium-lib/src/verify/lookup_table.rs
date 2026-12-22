@@ -1,0 +1,377 @@
+//! Reading the accounts a transaction loads from address lookup tables.
+//!
+//! A v0 message names a loaded account by its position in a table, so the
+//! checks in [`super`] cannot tell which account it is from the transaction
+//! alone. [`with_loaded_accounts`] reads the tables from the caller's own RPC
+//! node, not from the service that built the transaction, and puts the loaded
+//! accounts where the checks read them.
+//!
+//! A table's entries can be added to but not changed, so an entry read here is
+//! the one the transaction loads when it lands.
+
+use super::{instruction_program, VerifyError};
+use crate::{
+    client::SolanaRpcClient,
+    keypair::Pubkey,
+    solana_sdk::{
+        account::Account,
+        message::{v0::LoadedAddresses, VersionedMessage},
+        transaction::VersionedTransaction,
+    },
+    Error,
+};
+use itertools::Itertools;
+use solana_address_lookup_table_interface::{
+    program as address_lookup_table, state::AddressLookupTable,
+};
+use std::collections::HashMap;
+
+/// Copies of `txs` for the checks in [`super`] to read, with every account
+/// loaded from a lookup table among the static keys.
+///
+/// The copies are for checking only: they carry no signatures, and their
+/// headers do not say which loaded accounts are writable. Sign the
+/// transactions they were made from.
+///
+/// Fails when a table cannot be read, or when a transaction invokes a program
+/// loaded from one, which the runtime does not allow. Transactions that name no
+/// table need no request.
+pub async fn with_loaded_accounts<C: AsRef<SolanaRpcClient>>(
+    client: &C,
+    txs: &[VersionedTransaction],
+) -> Result<Vec<VersionedTransaction>, Error> {
+    let addresses: Vec<Pubkey> = txs
+        .iter()
+        .flat_map(|tx| tx.message.address_table_lookups().unwrap_or_default())
+        .map(|lookup| lookup.account_key)
+        .unique()
+        .collect();
+    let tables = if addresses.is_empty() {
+        HashMap::new()
+    } else {
+        let accounts = client.as_ref().get_multiple_accounts(&addresses).await?;
+        addresses
+            .into_iter()
+            .zip(accounts)
+            .filter_map(|(address, account)| Some((address, account?)))
+            .collect()
+    };
+    txs.iter()
+        .map(|tx| load_accounts(tx, &tables).map_err(Error::from))
+        .collect()
+}
+
+/// A copy of `tx` with the accounts it loads from `tables` appended to its
+/// static keys, in the order its instructions index them.
+pub(super) fn load_accounts(
+    tx: &VersionedTransaction,
+    tables: &HashMap<Pubkey, Account>,
+) -> Result<VersionedTransaction, VerifyError> {
+    // Appending the loaded keys would make a loaded program readable, so it is
+    // refused while the static keys are still told apart.
+    tx.message
+        .instructions()
+        .iter()
+        .try_for_each(|ix| instruction_program(tx, ix).map(drop))?;
+
+    let lookups = tx.message.address_table_lookups().unwrap_or_default();
+    let loaded = loaded_addresses(
+        &tx.message,
+        lookups.iter().map(|lookup| tables.get(&lookup.account_key)),
+    )
+    .map_err(|table| VerifyError::LookupTableUnresolved { table })?;
+
+    let mut message = tx.message.clone();
+    if let VersionedMessage::V0(v0) = &mut message {
+        v0.account_keys.extend(loaded.writable);
+        v0.account_keys.extend(loaded.readonly);
+        v0.address_table_lookups.clear();
+    }
+    Ok(VersionedTransaction {
+        signatures: vec![],
+        message,
+    })
+}
+
+/// The accounts `message` loads, read from `tables`, the accounts fetched for
+/// its lookups in lookup order. Instructions index the writable ones, then the
+/// readonly ones, after the static keys.
+///
+/// Fails with the address of a table that is missing, not owned by the lookup
+/// table program, undecodable, or too short for an index: a guess would
+/// misalign every index after it.
+pub(super) fn loaded_addresses<'a>(
+    message: &VersionedMessage,
+    tables: impl IntoIterator<Item = Option<&'a Account>>,
+) -> Result<LoadedAddresses, Pubkey> {
+    let mut tables = tables.into_iter();
+    message
+        .address_table_lookups()
+        .unwrap_or_default()
+        .iter()
+        .map(|lookup| {
+            let unresolved = || lookup.account_key;
+            let account = tables
+                .next()
+                .flatten()
+                .filter(|account| account.owner == address_lookup_table::ID)
+                .ok_or_else(unresolved)?;
+            let table = AddressLookupTable::deserialize(&account.data).map_err(|_| unresolved())?;
+            let entries = |positions: &[u8]| {
+                positions
+                    .iter()
+                    .map(|position| table.addresses.get(usize::from(*position)).copied())
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(unresolved)
+            };
+            Ok(LoadedAddresses {
+                writable: entries(&lookup.writable_indexes)?,
+                readonly: entries(&lookup.readonly_indexes)?,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use crate::solana_sdk::{
+        instruction::{AccountMeta, CompiledInstruction, Instruction},
+        message::{
+            v0::{self, MessageAddressTableLookup},
+            AddressLookupTableAccount,
+        },
+    };
+    use crate::{b64, solana_client::rpc_request::RpcRequest, verify::instruction_account};
+    use serde_json::json;
+    use solana_address_lookup_table_interface::state::LookupTableMeta;
+    use std::{borrow::Cow, sync::Arc};
+
+    /// The on-chain account of a lookup table holding `addresses`.
+    pub(in crate::verify) fn table_account(addresses: Vec<Pubkey>) -> Account {
+        Account {
+            lamports: 1,
+            data: AddressLookupTable {
+                meta: LookupTableMeta::default(),
+                addresses: Cow::Owned(addresses),
+            }
+            .serialize_for_tests()
+            .expect("serialize lookup table"),
+            owner: address_lookup_table::ID,
+            executable: false,
+            rent_epoch: u64::MAX,
+        }
+    }
+
+    /// `ixs` compiled against one table holding `addresses`, as the
+    /// blockchain-api compiles them, and that table.
+    pub(in crate::verify) fn compiled_with_table(
+        payer: &Pubkey,
+        ixs: &[Instruction],
+        addresses: Vec<Pubkey>,
+    ) -> (VersionedTransaction, HashMap<Pubkey, Account>) {
+        let table = AddressLookupTableAccount {
+            key: Pubkey::new_unique(),
+            addresses: addresses.clone(),
+        };
+        let tables = HashMap::from([(table.key, table_account(addresses))]);
+        let message = v0::Message::try_compile(payer, ixs, &[table], Default::default())
+            .expect("compile the fixture");
+        let tx = VersionedTransaction {
+            signatures: vec![],
+            message: VersionedMessage::V0(message),
+        };
+        (tx, tables)
+    }
+
+    /// An instruction naming a static, a readonly loaded and a writable loaded
+    /// account, in that order, and the table it is compiled against.
+    fn mixed() -> ([Pubkey; 3], VersionedTransaction, HashMap<Pubkey, Account>) {
+        let keys = [(); 3].map(|_| Pubkey::new_unique());
+        let ix = Instruction {
+            program_id: Pubkey::new_unique(),
+            accounts: vec![
+                AccountMeta::new(keys[0], false),
+                AccountMeta::new_readonly(keys[1], false),
+                AccountMeta::new(keys[2], false),
+            ],
+            data: vec![],
+        };
+        let (tx, tables) = compiled_with_table(
+            &Pubkey::new_unique(),
+            &[ix],
+            vec![Pubkey::new_unique(), keys[1], keys[2]],
+        );
+        let lookup = &tx.message.address_table_lookups().expect("a v0 message")[0];
+        assert_eq!(
+            (&lookup.writable_indexes, &lookup.readonly_indexes),
+            (&vec![2], &vec![1]),
+            "the fixture loads one account of each kind"
+        );
+        (keys, tx, tables)
+    }
+
+    fn unresolved(tx: &VersionedTransaction, tables: &HashMap<Pubkey, Account>) -> Pubkey {
+        match load_accounts(tx, tables).expect_err("the table must be refused") {
+            VerifyError::LookupTableUnresolved { table } => table,
+            other => panic!("refused for another reason: {other}"),
+        }
+    }
+
+    #[test]
+    fn loaded_accounts_are_read_at_the_positions_instructions_name() {
+        let (keys, tx, tables) = mixed();
+        let loaded = load_accounts(&tx, &tables).expect("a readable table");
+        let ix = &loaded.message.instructions()[0];
+        for (slot, key) in keys.iter().enumerate() {
+            assert_eq!(
+                instruction_account(&loaded, ix, slot).expect("a readable account"),
+                *key,
+                "account {slot}"
+            );
+        }
+    }
+
+    #[test]
+    fn writable_accounts_of_every_table_come_before_readonly_ones() {
+        let keys = [(); 4].map(|_| Pubkey::new_unique());
+        let lookups = [(); 2].map(|_| MessageAddressTableLookup {
+            account_key: Pubkey::new_unique(),
+            writable_indexes: vec![1],
+            readonly_indexes: vec![0],
+        });
+        let tables = [
+            table_account(vec![keys[2], keys[0]]),
+            table_account(vec![keys[3], keys[1]]),
+        ];
+        let message = VersionedMessage::V0(v0::Message {
+            address_table_lookups: lookups.to_vec(),
+            ..Default::default()
+        });
+        let loaded =
+            loaded_addresses(&message, tables.iter().map(Some)).expect("two readable tables");
+        assert_eq!(loaded.writable, keys[..2]);
+        assert_eq!(loaded.readonly, keys[2..]);
+    }
+
+    #[test]
+    fn a_missing_table_is_refused() {
+        let (_, tx, tables) = mixed();
+        let named = *tables.keys().next().expect("one table");
+        assert_eq!(unresolved(&tx, &HashMap::new()), named);
+    }
+
+    #[test]
+    fn a_table_owned_by_another_program_is_refused() {
+        let (_, tx, mut tables) = mixed();
+        let (named, account) = tables.iter_mut().next().expect("one table");
+        let named = *named;
+        account.owner = Pubkey::new_unique();
+        assert_eq!(unresolved(&tx, &tables), named);
+    }
+
+    #[test]
+    fn a_table_too_short_for_an_index_is_refused() {
+        let (keys, tx, mut tables) = mixed();
+        let (named, account) = tables.iter_mut().next().expect("one table");
+        let named = *named;
+        // Holds the readonly entry at 1 but not the writable one at 2.
+        *account = table_account(vec![Pubkey::new_unique(), keys[1]]);
+        assert_eq!(unresolved(&tx, &tables), named);
+    }
+
+    #[test]
+    fn a_program_loaded_from_a_table_is_refused() {
+        // The table resolves, so only the program check can refuse this.
+        let (_, mut tx, tables) = mixed();
+        let loaded_index = tx.message.static_account_keys().len() as u8;
+        if let VersionedMessage::V0(message) = &mut tx.message {
+            message.instructions.push(CompiledInstruction {
+                program_id_index: loaded_index,
+                accounts: vec![],
+                data: vec![],
+            });
+        }
+        let err = load_accounts(&tx, &tables).expect_err("a loaded program must be refused");
+        assert!(
+            matches!(err, VerifyError::LookupTable { what: "a program" }),
+            "{err}"
+        );
+    }
+
+    /// A client whose node answers a request for several accounts with
+    /// `accounts`, in order.
+    fn answering(accounts: &[Option<&Account>]) -> Arc<SolanaRpcClient> {
+        let value: Vec<_> = accounts
+            .iter()
+            .map(|account| {
+                account.map(|account| {
+                    json!({
+                        "lamports": account.lamports,
+                        "data": [b64::encode(&account.data), "base64"],
+                        "owner": account.owner.to_string(),
+                        "executable": account.executable,
+                        "rentEpoch": account.rent_epoch,
+                    })
+                })
+            })
+            .collect();
+        let answer = json!({ "context": { "slot": 1 }, "value": value });
+        Arc::new(SolanaRpcClient::new_mock_with_mocks(
+            "succeeds".to_string(),
+            HashMap::from([(RpcRequest::GetMultipleAccounts, answer)]),
+        ))
+    }
+
+    #[tokio::test]
+    async fn each_transaction_is_read_with_the_table_it_names() {
+        let ((first, tx_a, tables_a), (second, tx_b, tables_b)) = (mixed(), mixed());
+        let accounts = [&tables_a, &tables_b].map(|tables| tables.values().next());
+        let read = with_loaded_accounts(&answering(&accounts), &[tx_a, tx_b])
+            .await
+            .expect("two readable tables");
+        for (tx, keys) in read.iter().zip([first, second]) {
+            let ix = &tx.message.instructions()[0];
+            let named = [0, 1, 2].map(|slot| instruction_account(tx, ix, slot).expect("account"));
+            assert_eq!(named, keys);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_table_the_node_does_not_hold_is_refused() {
+        // The absent table is the first of two, so an answer that is not
+        // matched to its address blames the other.
+        let ((_, tx_a, tables_a), (_, tx_b, tables_b)) = (mixed(), mixed());
+        let absent = *tables_a.keys().next().expect("one table");
+        let client = answering(&[None, tables_b.values().next()]);
+        let err = with_loaded_accounts(&client, &[tx_a, tx_b])
+            .await
+            .expect_err("an absent table must be refused");
+        assert!(
+            matches!(
+                err,
+                Error::Verify(VerifyError::LookupTableUnresolved { table }) if table == absent
+            ),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_transaction_naming_no_table_needs_no_request() {
+        // The "fails" mock answers every request with an error.
+        let client = Arc::new(SolanaRpcClient::new_mock("fails".to_string()));
+        let (_, with_table, _) = mixed();
+        with_loaded_accounts(&client, std::slice::from_ref(&with_table))
+            .await
+            .expect_err("a table has to be requested");
+
+        let mut without = with_table;
+        if let VersionedMessage::V0(message) = &mut without.message {
+            message.address_table_lookups.clear();
+        }
+        let read = with_loaded_accounts(&client, std::slice::from_ref(&without))
+            .await
+            .expect("nothing to request");
+        assert_eq!(read[0].message, without.message);
+    }
+}

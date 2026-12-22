@@ -1,5 +1,6 @@
 use crate::{
-    anchor_client, anchor_lang, blockchain_api, client, hotspot::cert, solana_client, squads, token,
+    anchor_client, anchor_lang, blockchain_api, client, hotspot::cert, solana_client, squads,
+    token, verify,
 };
 use std::{array::TryFromSliceError, num::TryFromIntError};
 use thiserror::Error;
@@ -50,6 +51,8 @@ pub enum Error {
     BlockchainApi(#[from] blockchain_api::BlockchainApiError),
     #[error("squads: {0}")]
     Squads(#[from] squads::SquadsError),
+    #[error("verify: {0}")]
+    Verify(#[from] verify::VerifyError),
     /// Asset owner doesn't match the caller's expectation. Surfaced by
     /// owner pre-checks (e.g. the Squads-mode asset/hotspot wrappers,
     /// which enforce this so a proposer can't ship an un-executable

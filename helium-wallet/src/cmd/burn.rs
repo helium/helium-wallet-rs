@@ -65,7 +65,7 @@ impl Cmd {
                 memo,
             })
             .await?;
-        let unsigned = response.decode_transactions()?;
+        let unsigned = transactions_to_check(&client, &response).await?;
         if is_proposal {
             assert_wraps_no_burn(&unsigned)?;
         } else {

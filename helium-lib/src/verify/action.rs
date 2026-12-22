@@ -232,8 +232,7 @@ fn requested_hotspot(key: &str) -> Result<helium_crypto::PublicKey, VerifyError>
 /// asset's id from the merkle tree and the leaf nonce the instruction carries,
 /// and verifies the proof against a leaf hashed with that id. An instruction
 /// whose tree and nonce do not derive to `asset` therefore cannot act on it,
-/// and one that does cannot act on anything else. A tree loaded from a lookup
-/// table cannot be read, and is refused.
+/// and one that does cannot act on anything else.
 fn assert_leaf_asset(
     ix: &NamedInstruction<'_>,
     tree_index: usize,
@@ -622,7 +621,13 @@ pub mod wrapped {
 
 #[cfg(test)]
 mod tests {
-    use super::{super::JUPITER_AGGREGATOR_V6, *};
+    use super::{
+        super::{
+            lookup_table::{load_accounts, tests::compiled_with_table},
+            JUPITER_AGGREGATOR_V6,
+        },
+        *,
+    };
     use crate::{
         blockchain_api::types::{DataOnlyNetwork, DeviceType, UpdateInfoFeePayer},
         solana_sdk::{
@@ -719,10 +724,22 @@ mod tests {
 
     /// Asserts `result` is an error matching `pattern`.
     macro_rules! assert_refused {
-        ($result:expr, $pattern:pat) => {{
+        ($result:expr, $pattern:pat $(if $guard:expr)?) => {{
             let err = $result.expect_err("the transaction must be refused");
-            assert!(matches!(err, $pattern), "{err}");
+            assert!(matches!(err, $pattern $(if $guard)?), "{err}");
         }};
+    }
+
+    /// `t` compiled against a lookup table holding `addresses`: as a builder
+    /// returns it, and with its loaded accounts read.
+    fn table_loaded(
+        t: &VersionedTransaction,
+        addresses: Vec<Pubkey>,
+    ) -> (VersionedTransaction, VersionedTransaction) {
+        let (payer, ixs) = parts(t);
+        let (unread, tables) = compiled_with_table(&payer, &ixs, addresses);
+        let read = load_accounts(&unread, &tables).expect("a readable table");
+        (unread, read)
     }
 
     /// A System Program `Transfer` of `lamports` from `from` to a fresh key.
@@ -1322,6 +1339,33 @@ mod tests {
     }
 
     #[test]
+    fn a_delegation_whose_sub_dao_is_loaded_from_a_lookup_table_is_accepted() {
+        let sd = Pubkey::new_unique();
+        let (unread, read) = table_loaded(&dc_delegate_tx(sd, ROUTER, 500), vec![sd]);
+        assert_refused!(
+            assert_dc_delegate(&[unread], &sd, ROUTER, 500),
+            VerifyError::LookupTable { .. }
+        );
+        assert_dc_delegate(&[read], &sd, ROUTER, 500).expect("the requested delegation");
+    }
+
+    #[test]
+    fn a_delegation_loading_another_subdao_from_a_lookup_table_is_refused() {
+        let (sd, other) = (Pubkey::new_unique(), Pubkey::new_unique());
+        // The table holds the requested sub-dao too, so what is refused is the
+        // entry the transaction loads.
+        let (_, read) = table_loaded(&dc_delegate_tx(other, ROUTER, 500), vec![sd, other]);
+        assert_refused!(
+            assert_dc_delegate(&[read], &sd, ROUTER, 500),
+            VerifyError::ActionAccount {
+                role: "sub-dao",
+                actual,
+                ..
+            } if actual == other
+        );
+    }
+
+    #[test]
     fn a_delegation_to_another_router_is_refused() {
         let sd = Pubkey::new_unique();
         assert_refused!(
@@ -1456,6 +1500,20 @@ mod tests {
         );
         assert_rewards_destination(&[destination_tx(&a, w, d)], TOKEN, &a, &w, &d)
             .expect("the requested redirect");
+    }
+
+    #[test]
+    fn a_cleared_rewards_destination_loaded_from_a_lookup_table_is_accepted() {
+        // The default key a destination is cleared to is the System Program's,
+        // which the common lookup table holds.
+        let (w, a) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let cleared = Pubkey::default();
+        let (unread, read) = table_loaded(&destination_tx(&a, w, cleared), vec![cleared]);
+        assert_refused!(
+            assert_rewards_destination(&[unread], TOKEN, &a, &w, &cleared),
+            VerifyError::LookupTable { .. }
+        );
+        assert_rewards_destination(&[read], TOKEN, &a, &w, &cleared).expect("the requested clear");
     }
 
     #[test]

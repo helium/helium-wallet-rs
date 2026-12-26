@@ -582,7 +582,7 @@ pub enum ApiSigning {
     FreshBlockhash,
     /// Preserve the message, blockhash, and any co-signatures already present,
     /// filling in only the wallet's slot. Required for the ECC-verifier-co-signed
-    /// data-only issue transaction.
+    /// data-only issue transaction and the rewards-oracle-co-signed claim.
     PreserveCosigned,
 }
 
@@ -1451,6 +1451,15 @@ mod guard_call_sites {
             include_str!("assets/transfer.rs"),
             "verify::wrapped::asset_transfer",
         );
+    }
+
+    #[test]
+    fn a_claim_keeps_the_rewards_oracle_signature() {
+        // The oracle signs the message the server built, so signing it as the
+        // sole signer, over a fresh blockhash, refuses every claim.
+        let code = strip_comments(include_str!("assets/claim/one.rs"));
+        assert!(code.contains("ApiSigning::PreserveCosigned"));
+        assert!(!code.contains("ApiSigning::FreshBlockhash"));
     }
 
     #[test]

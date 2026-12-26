@@ -44,6 +44,9 @@ impl Cmd {
                 },
             )
             .await?;
+        // The rewards oracle co-signs the claim, since it sets the reward amount
+        // the claim distributes. A fresh blockhash would void that signature, so
+        // keep the server's message and add only the wallet's.
         let claim_response = self
             .commit
             .commit_via_api(
@@ -51,7 +54,7 @@ impl Cmd {
                 &client,
                 &response,
                 &*signer,
-                ApiSigning::FreshBlockhash,
+                ApiSigning::PreserveCosigned,
             )
             .await
             .context("while claiming rewards")?;
